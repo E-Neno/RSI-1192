@@ -1,0 +1,16 @@
+{
+  "conditions": [
+    { "type": "forge:mod_loaded", "modid": "refinedstorage" },
+    { "type": "rs_integration:unified_disk_enabled" }
+  ],
+  "type": "minecraft:crafting_shaped",
+  "pattern": ["ARA", "IHF", "ARA"],
+  "key": {
+    "A": { "item": "minecraft:amethyst_shard" },
+    "R": { "item": "minecraft:redstone" },
+    "I": { "item": "refinedstorage:64k_storage_part" },
+    "F": { "item": "refinedstorage:64k_fluid_storage_part" },
+    "H": { "item": "refinedstorage:storage_housing" }
+  },
+  "result": { "item": "rs_integration:unified_storage_disk" }
+}

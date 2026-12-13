@@ -1,0 +1,60 @@
+package com.huanghuang.rsintegration.feature.doll;
+
+import com.huanghuang.rsintegration.core.RsiCore;
+import com.huanghuang.rsintegration.util.CuriosAccess;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntityType;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+import net.minecraftforge.eventbus.api.IEventBus;
+import net.minecraftforge.registries.DeferredRegister;
+import net.minecraftforge.registries.ForgeRegistries;
+import net.minecraftforge.registries.RegistryObject;
+
+/** 彩蛋玩偶模块的方块、方块实体与自定义音效注册表（不依赖可选模组）。 */
+public final class DollRegistry {
+
+    private static final DeferredRegister<Block> BLOCKS =
+            DeferredRegister.create(ForgeRegistries.BLOCKS, RsiCore.MOD_ID);
+
+    private static final DeferredRegister<BlockEntityType<?>> BLOCK_ENTITIES =
+            DeferredRegister.create(ForgeRegistries.BLOCK_ENTITY_TYPES, RsiCore.MOD_ID);
+
+    private static final DeferredRegister<SoundEvent> SOUNDS =
+            DeferredRegister.create(ForgeRegistries.SOUND_EVENTS, RsiCore.MOD_ID);
+
+    public static final RegistryObject<Block> HUANG_LOVE_DOLL = BLOCKS.register(
+            "huang_love_doll",
+            () -> new DollBlock(BlockBehaviour.Properties.copy(Blocks.WHITE_WOOL).noOcclusion()));
+
+    public static final RegistryObject<Block> KK_DOLL = BLOCKS.register(
+            "kk_doll",
+            () -> new DecorativeDollBlock(BlockBehaviour.Properties.copy(Blocks.WHITE_WOOL).noOcclusion()));
+
+    public static final RegistryObject<BlockEntityType<DollBlockEntity>> DOLL_BLOCK_ENTITY = BLOCK_ENTITIES.register(
+            "huang_love_doll",
+            () -> BlockEntityType.Builder.of(DollBlockEntity::new, HUANG_LOVE_DOLL.get(), KK_DOLL.get()).build(null));
+
+    public static final RegistryObject<SoundEvent> HUANG_LOVE_LAUGH = SOUNDS.register(
+            "doll.huang_love_laugh",
+            () -> new SoundEvent(
+                    new ResourceLocation(RsiCore.MOD_ID, "doll.huang_love_laugh")));
+
+    static {
+        DollBlockState.bind(DOLL_BLOCK_ENTITY, HUANG_LOVE_LAUGH);
+    }
+
+    private DollRegistry() {}
+
+    public static void register(IEventBus modBus) {
+        BLOCKS.register(modBus);
+        BLOCK_ENTITIES.register(modBus);
+        SOUNDS.register(modBus);
+        DollFlightSync.register();
+        DollVisionSync.register();
+        DollTitles.register();
+        
+    }
+}

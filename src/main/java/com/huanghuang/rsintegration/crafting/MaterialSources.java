@@ -1,0 +1,264 @@
+package com.huanghuang.rsintegration.crafting;
+import com.huanghuang.rsintegration.crafting.support.MaterialAvailabilityCache;
+import com.huanghuang.rsintegration.crafting.model.StackKey;
+import com.huanghuang.rsintegration.crafting.endpoint.CraftStorageEndpoint;
+
+import com.huanghuang.rsintegration.core.RsiCore;
+import com.huanghuang.rsintegration.util.LogSampler;
+import com.huanghuang.rsintegration.storage.StorageSnapshotResult;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraftforge.registries.ForgeRegistries;
+import net.minecraft.world.item.Items;
+import net.minecraftforge.fml.ModList;
+
+import javax.annotation.Nullable;
+import java.util.*;
+
+public final class MaterialSources {
+
+    private static final LogSampler OVERFLOW_LOGS = new LogSampler(60_000L);
+
+    private MaterialSources() {}
+
+    public static long saturatedAdd(long left, long right) {
+        if (right <= 0) return left;
+        return left > Long.MAX_VALUE - right ? Long.MAX_VALUE : left + right;
+    }
+
+    /**
+     * 将外部或旧版本调用方传入的数量表归一为 Long。
+     *
+     * <p>数量表的泛型在运行时会被擦除；升级过程中仍可能收到
+     * {@link Integer} 值。统一在存储边界转换，避免后续读取时发生
+     * {@code Integer cannot be cast to Long}。</p>
+     */
+    public static Map<StackKey, Long> toLongCounts(Map<?, ?> supplied) {
+        if (supplied == null || supplied.isEmpty()) return Map.of();
+        Map<StackKey, Long> normalized = new HashMap<>(supplied.size());
+        supplied.forEach((rawKey, rawAmount) -> {
+            if (!(rawKey instanceof StackKey key) || !(rawAmount instanceof Number number)) return;
+            long amount = number.longValue();
+            if (amount <= 0L) return;
+            normalized.merge(key, amount, MaterialSources::saturatedAdd);
+        });
+        return Map.copyOf(normalized);
+    }
+
+    static int saturatedAdd(int left, int right) {
+        if (right <= 0) return left;
+        return left > Integer.MAX_VALUE - right ? Integer.MAX_VALUE : left + right;
+    }
+
+    private static void mergeAvailable(Map<StackKey, Long> counts, StackKey key, long amount,
+                                       String source) {
+        if (amount <= 0) {
+            if (amount < 0 && OVERFLOW_LOGS.allow("negative:" + key.item())) {
+                RsiCore.LOGGER.warn(
+                        "[RSI-Materials] rejected negative external quantity: source={} item={} amount={} nbt={}",
+                        source, ForgeRegistries.ITEMS.getKey(key.item()), amount, key.tag());
+            }
+            return;
+        }
+        long before = counts.getOrDefault(key, 0L);
+        long after = saturatedAdd(before, amount);
+        counts.put(key, after);
+        if (after == Long.MAX_VALUE
+                && OVERFLOW_LOGS.allow("saturated:" + key.item())) {
+            RsiCore.LOGGER.warn(
+                    "[RSI-Materials] quantity saturated for planning: source={} item={} amount={} existing={} planningCount={} limit={}",
+                    source, ForgeRegistries.ITEMS.getKey(key.item()), amount, before, after,
+                    Long.MAX_VALUE);
+        }
+    }
+
+    /** 统计玩家主背包及按材料来源设置允许访问的背包。 */
+    public static Map<StackKey, Long> countInventory(Player player) {
+        return countInventoryForTypes(player, null);
+    }
+
+    /** 预览对账仅为相关物品创建精确 NBT 身份，不反复复制背包内无关材料。 */
+    public static Map<StackKey, Long> countInventoryForTypes(Player player, @Nullable Set<Item> itemTypes) {
+        Map<StackKey, Long> map = new HashMap<>();
+        Inventory inv = player.getInventory();
+        for (ItemStack stack : MaterialSourceSelection.current().inventory() ? inv.items : List.<ItemStack>of()) {
+            if (!stack.isEmpty() && (itemTypes == null || itemTypes.contains(stack.getItem()))) {
+                mergeAvailable(map, StackKey.of(stack, true), stack.getCount(), "player_inventory");
+            }
+        }
+        // Count backpack contents (including backpacks in curio slots)
+        if (MaterialSourceSelection.current().backpacks()
+                && player instanceof ServerPlayer sp && ModList.get().isLoaded("sophisticatedbackpacks")) {
+            try {
+                for (var bp : ExtractionLedger
+                        .findAllBackpackInventories(sp)) {
+                    for (int i = 0; i < bp.getSlots(); i++) {
+                        ItemStack stack = bp.getStackInSlot(i);
+                        if (!stack.isEmpty() && (itemTypes == null || itemTypes.contains(stack.getItem()))
+                                && !InventoryProtectionPolicy.isProtectedBackpackItem(stack)) {
+                            mergeAvailable(map, StackKey.of(stack, true), stack.getCount(), "backpack");
+                        }
+                    }
+                }
+            } catch (Exception e) { RsiCore.LOGGER.debug("[RSI] backpack inventory scan failed", e); }
+        }
+        return map;
+    }
+
+    /** 合并随身与选定端点的精确库存，同一刻内复用。 */
+    public static Map<StackKey, Long> listAllAvailable(
+            ServerPlayer player, @Nullable CraftStorageEndpoint endpoint) {
+        return readAllAvailable(player, endpoint, false).counts();
+    }
+
+    public static AvailabilityLoad readAllAvailable(
+            ServerPlayer player, @Nullable CraftStorageEndpoint endpoint, boolean fresh) {
+        if (fresh) return loadAllAvailable(player, endpoint);
+        int currentTick = currentTick(player);
+        String cacheKey = cacheKey(player, endpoint) + ":sources=" + MaterialSourceSelection.current().mask();
+        Map<StackKey, Long> cached = MaterialAvailabilityCache.get(cacheKey, currentTick);
+        if (cached != null) {
+            Map<StackKey, Long> normalized = toLongCounts(cached);
+            if (!normalized.equals(cached)) MaterialAvailabilityCache.replace(cacheKey, normalized);
+            return new AvailabilityLoad(normalized, true);
+        }
+        AvailabilityLoad loaded = loadAllAvailable(player, endpoint);
+        if (loaded.snapshotSuccessful()) MaterialAvailabilityCache.store(cacheKey, loaded.counts());
+        return loaded;
+    }
+
+    /**
+     * 执行阶段使用的新鲜视图。玩家或后端刚修改库存时，同一 tick 的缓存
+     * 不能作为最终下单依据。
+     */
+    public static Map<StackKey, Long> listAllAvailableFresh(
+            ServerPlayer player, @Nullable CraftStorageEndpoint endpoint) {
+        return readAllAvailable(player, endpoint, true).counts();
+    }
+
+    private static AvailabilityLoad loadAllAvailable(
+            ServerPlayer player, @Nullable CraftStorageEndpoint endpoint) {
+        Map<StackKey, Long> available = new HashMap<>(toLongCounts(countInventory(player)));
+        if (endpoint == null || !MaterialSourceSelection.current().storageNetwork()) {
+            return new AvailabilityLoad(available, true);
+        }
+        var snapshotResult = NetworkFluidStock.withNativeStock(endpoint, player, null, endpoint.snapshot(player));
+        if (!snapshotResult.successful()) return new AvailabilityLoad(available, false);
+        snapshotResult.snapshot().ifPresent(snapshot -> snapshot.items().forEach(item ->
+                mergeAvailable(available, StackKey.of(item.stack(), true), item.amount(),
+                        "storage_snapshot")));
+        // 预览可显示后端可装填的桶；实际扣料仍由账本预留空桶和流体。
+        for (ItemStack filled : List.of(new ItemStack(Items.WATER_BUCKET),
+                new ItemStack(Items.LAVA_BUCKET))) {
+            long derived = endpoint.session().countDerivedContainer(player, filled);
+            if (derived > 0) {
+                mergeAvailable(available, StackKey.of(filled, true), derived, "derived_container");
+            }
+        }
+        if (RsiCore.LOGGER.isDebugEnabled()) {
+            long exact = 0L;
+            for (var entry : available.entrySet()) {
+                var id = ForgeRegistries.ITEMS.getKey(entry.getKey().item());
+                if (id != null && (id.toString().equals("confluence:demon_heart")
+                        || id.toString().equals("terra_curio:demon_heart"))) {
+                    exact = saturatedAdd(exact, entry.getValue());
+                }
+            }
+            RsiCore.LOGGER.debug(
+                    "[RSI-Materials] snapshot status={} storedItems={} availableKeys={} demon_heart={}",
+                    snapshotResult.status(),
+                    snapshotResult.snapshot().map(s -> s.items().size()).orElse(0),
+                    available.size(), exact);
+        }
+        return new AvailabilityLoad(available, true);
+    }
+
+    /** 网络读取失败时仅保留随身库存；未知库存不能用于计算付费缺口。 */
+    public record AvailabilityLoad(Map<StackKey, Long> counts, boolean snapshotSuccessful) {
+        public AvailabilityLoad {
+            counts = Map.copyOf(counts);
+        }
+    }
+
+    // describeKnownInitialShortage moved to InitialMaterialPlan so MaterialSources stays graph-independent.
+
+    /** 确认时只刷新计划实际需要的物品类型与流体。 */
+    public static Map<StackKey, Long> listAvailableForTypes(
+            ServerPlayer player, @Nullable CraftStorageEndpoint endpoint,
+            Set<Item> itemTypes) {
+        return readAvailableForTypes(player, endpoint, itemTypes).counts();
+    }
+
+    private static AvailabilityLoad readAvailableForTypes(
+            ServerPlayer player, @Nullable CraftStorageEndpoint endpoint, Set<Item> itemTypes) {
+        if (itemTypes == null || itemTypes.isEmpty()) return new AvailabilityLoad(Map.of(), true);
+        Map<StackKey, Long> available = countInventoryForTypes(player, itemTypes);
+        if (endpoint == null || !MaterialSourceSelection.current().storageNetwork()) {
+            return new AvailabilityLoad(available, true);
+        }
+
+        StorageSnapshotResult snapshotResult = NetworkFluidStock.withNativeStock(
+                endpoint, player, itemTypes, endpoint.snapshot(player, Set.copyOf(itemTypes)));
+        if (!snapshotResult.successful()) return new AvailabilityLoad(available, false);
+        snapshotResult.snapshot().ifPresent(snapshot -> snapshot.items().forEach(item -> {
+            ItemStack stack = item.stack();
+            if (!stack.isEmpty() && itemTypes.contains(stack.getItem())) {
+                mergeAvailable(available, StackKey.of(stack, true), item.amount(),
+                        "revalidation_snapshot");
+            }
+        }));
+        for (ItemStack filled : List.of(new ItemStack(Items.WATER_BUCKET),
+                new ItemStack(Items.LAVA_BUCKET))) {
+            if (!itemTypes.contains(filled.getItem())) continue;
+            long derived = endpoint.session().countDerivedContainer(player, filled);
+            if (derived > 0) {
+                mergeAvailable(available, StackKey.of(filled, true), derived,
+                        "revalidation_derived_container");
+            }
+        }
+        return new AvailabilityLoad(available, true);
+    }
+
+    /** 玩家或存储写入后清除该玩家本刻的所有库存视图。 */
+    public static void invalidateFor(ServerPlayer player) {
+        MaterialAvailabilityCache.invalidate(player.getUUID());
+    }
+
+    public static void invalidateFor(ServerPlayer player, @Nullable CraftStorageEndpoint endpoint) {
+        invalidateFor(player);
+    }
+
+    public static Map<StackKey, Long> listAvailableForTypes(ServerPlayer player,
+            @Nullable CraftStorageEndpoint endpoint, Set<Item> itemTypes, MaterialSourceSelection sources) {
+        try (MaterialSourceSelection.Scope ignored = sources.enter()) {
+            return listAvailableForTypes(player, endpoint, itemTypes);
+        }
+    }
+
+    public static AvailabilityLoad readAvailableForTypes(ServerPlayer player,
+            @Nullable CraftStorageEndpoint endpoint, Set<Item> itemTypes, MaterialSourceSelection sources) {
+        try (MaterialSourceSelection.Scope ignored = sources.enter()) {
+            return readAvailableForTypes(player, endpoint, itemTypes);
+        }
+    }
+
+    private static int currentTick(ServerPlayer player) {
+        MinecraftServer server = player.getServer();
+        return server != null ? server.getTickCount() : 0;
+    }
+
+    private static String cacheKey(ServerPlayer player, @Nullable CraftStorageEndpoint endpoint) {
+        if (endpoint == null) return player.getUUID() + ":inventory";
+        try {
+            return player.getUUID() + ":" + endpoint.session().reference();
+        } catch (RuntimeException ignored) {
+            // A malformed/disconnected endpoint should remain usable as a
+            // non-cached view rather than taking down the craft request.
+            return player.getUUID() + ":endpoint@" + System.identityHashCode(endpoint);
+        }
+    }
+}

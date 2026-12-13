@@ -1,0 +1,34 @@
+package com.huanghuang.rsintegration.feature.foodorder.client;
+
+import com.huanghuang.rsintegration.util.SharedText;
+import net.minecraft.client.Minecraft;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.huanghuang.rsintegration.port.Button;
+import com.huanghuang.rsintegration.port.Tooltip;
+import net.minecraft.network.chat.Component;
+import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.api.distmarker.OnlyIn;
+
+/** 贴在详情纸页右下方的红色燕尾书签。 */
+@OnlyIn(Dist.CLIENT)
+public final class FoodOrderBookmarkButton extends Button {
+    private boolean favorite;
+
+    FoodOrderBookmarkButton(int x, int y, int width, int height, OnPress onPress) {
+        super(x, y, width, height, Component.empty(), onPress, DEFAULT_NARRATION);
+        setFavorite(false);
+    }
+
+    void setFavorite(boolean favorite) {
+        this.favorite = favorite;
+        setMessage(favorite ? Component.translatable("rsi.food_order.favorite.saved") : SharedText.FAVORITE.text());
+        setTooltip(Tooltip.create(Component.translatable(favorite
+                ? "rsi.food_order.favorite.remove" : "rsi.food_order.favorite.add")));
+    }
+
+    @Override
+    public void renderButton(PoseStack graphics, int mouseX, int mouseY, float partialTick) {
+        FoodOrderTheme.bookmark(graphics, Minecraft.getInstance().font, getMessage(),
+                this.x, this.y, getWidth(), getHeight(), isHoveredOrFocused(), favorite);
+    }
+}

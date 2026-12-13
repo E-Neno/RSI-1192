@@ -1,0 +1,392 @@
+package com.huanghuang.rsintegration.feature.foodorder.client;
+
+import com.huanghuang.rsintegration.client.ui.UiRect;
+import com.huanghuang.rsintegration.client.ui.UiScroll;
+import com.huanghuang.rsintegration.core.RsiCore;
+import com.huanghuang.rsintegration.feature.foodorder.model.FoodOrderEntry;
+import com.huanghuang.rsintegration.feature.foodorder.model.FoodOrderListPacket;
+import com.huanghuang.rsintegration.feature.foodorder.model.FoodOrderSnapshot;
+import com.huanghuang.rsintegration.feature.foodorder.network.FoodOrderRequestListPacket;
+import com.huanghuang.rsintegration.feature.foodorder.network.FoodOrderSubmitPacket;
+import com.huanghuang.rsintegration.network.packet.NetworkHandler;
+import com.huanghuang.rsintegration.util.SharedText;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.huanghuang.rsintegration.port.EditBox;
+import com.huanghuang.rsintegration.port.Tooltip;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.tooltip.ClientTooltipComponent;
+import net.minecraft.network.chat.Component;
+import net.minecraft.util.FormattedCharSequence;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.api.distmarker.OnlyIn;
+import net.minecraftforge.fml.loading.FMLPaths;
+import net.minecraftforge.registries.ForgeRegistries;
+import org.lwjgl.glfw.GLFW;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Food-order terminal screen backed by UiRect / UiScroll. */
+@OnlyIn(Dist.CLIENT)
+public final class FoodOrderScreen extends Screen {
+    private static final int ROW_H = 20, PANEL_W = 460, PANEL_H = 250, HEADER_H = 22, SLOT = 18;
+    private static final long TIMEOUT_MS = 8_000L;
+
+    private final List<FoodOrderEntry> entries = new ArrayList<>();
+    private final List<FoodOrderEntry> shown = new ArrayList<>();
+    private final Map<Item, FoodOrderSearchIndex> searchIndex = new IdentityHashMap<>();
+    private final FoodOrderListAccumulator listAccumulator = new FoodOrderListAccumulator();
+    private final FoodOrderFavorites favorites = new FoodOrderFavorites();
+    private final UiScroll listScroll = new UiScroll();
+    private final UiScroll detailScroll = new UiScroll();
+
+    private EditBox searchBox;
+    private FoodOrderButton orderOneButton, orderAllButton;
+    private FoodOrderDropdown filterDropdown;
+    private FoodOrderBookmarkButton bookmarkButton;
+    private Path favoritesPath;
+
+    private Component sources = Component.empty();
+    private int totalUneaten, totalOrderable, selected = -1, lastClicked = -1, detailLineWidth, detailModifiers;
+    private boolean indexing, partial, loading = true;
+    private long epoch, receivedAt = System.currentTimeMillis(), lastClickAt, detailUpdatedAt;
+    private FoodOrderViewMode viewMode = FoodOrderViewMode.ALL;
+    private FoodOrderEntry detailEntry;
+    private List<ClientTooltipComponent> detailLines = List.of();
+
+    private UiRect panel = UiRect.EMPTY, listRect = UiRect.EMPTY, detailRect = UiRect.EMPTY;
+    private int buttonY;
+
+    public FoodOrderScreen() { super(Component.translatable("rsi.food_order.title")); }
+
+    @Override
+    protected void init() {
+        super.init();
+        panel = UiRect.centered(width, height, Math.min(PANEL_W, width - 16), Math.min(PANEL_H, height - 16));
+        int lw = Math.max(40, Math.min(190, (panel.w() - 26) * 45 / 100));
+        listRect = new UiRect(panel.x() + 8, panel.y() + 64, lw, Math.max(ROW_H * 3, panel.h() - 104));
+        buttonY = panel.bottom() - 22;
+        int dy = panel.y() + 42;
+        detailRect = new UiRect(listRect.right() + 10, dy, Math.max(40, panel.w() - lw - 26), Math.max(30, buttonY - 12 - dy));
+        if (favoritesPath == null) {
+            favoritesPath = FMLPaths.CONFIGDIR.get().resolve("rs_integration").resolve("food-order-favorites.json");
+            if (!favorites.load(favoritesPath)) RsiCore.LOGGER.warn("[RSI-FoodOrder] Cannot load favorites: {}", favoritesPath);
+        }
+
+        String query = searchBox == null ? "" : searchBox.getValue();
+        searchBox = new EditBox(font, listRect.x() + 13, panel.y() + 46, Math.max(30, listRect.w() - 87), 14,
+                Component.translatable("rsi.food_order.search"));
+        searchBox.setBordered(false);
+        searchBox.setTextColor(FoodOrderTheme.TEXT);
+        searchBox.setMaxLength(60);
+        searchBox.setHint(Component.translatable("rsi.food_order.search"));
+        searchBox.setTooltip(Tooltip.create(Component.translatable("rsi.food_order.search_hint")));
+        searchBox.setValue(query);
+        searchBox.setResponder(t -> rebuild(false));
+        addRenderableWidget(searchBox);
+
+        filterDropdown = addRenderableWidget(new FoodOrderDropdown(font, listRect.right() - 68, panel.y() + 42, 68, 16,
+                viewMode, m -> { viewMode = m; rebuild(false); }));
+        addRenderableWidget(new FoodOrderButton(panel.right() - 54, panel.y() + 3, 46, 16, SharedText.REFRESH.text(),
+                b -> requestRefresh()));
+        orderAllButton = addRenderableWidget(new FoodOrderButton(listRect.x(), buttonY, listRect.w(), 16,
+                Component.translatable("rsi.food_order.order_all"),
+                b -> NetworkHandler.CHANNEL.sendToServer(new FoodOrderSubmitPacket(ItemStack.EMPTY, true, null, epoch))));
+        orderOneButton = addRenderableWidget(new FoodOrderButton(detailRect.x(), buttonY, Math.min(96, Math.max(40, detailRect.w())), 16,
+                Component.translatable("rsi.food_order.order_one"), b -> orderSelected()));
+        int bw = Math.min(56, Math.max(24, detailRect.w() - 12));
+        bookmarkButton = addRenderableWidget(new FoodOrderBookmarkButton(detailRect.right() - bw + 4, detailRect.bottom() - 34,
+                bw, 16, b -> toggleFavorite()));
+
+        NetworkHandler.CHANNEL.sendToServer(new FoodOrderRequestListPacket());
+        rebuild(false);
+    }
+
+    private void requestRefresh() {
+        loading = true; receivedAt = System.currentTimeMillis();
+        NetworkHandler.CHANNEL.sendToServer(new FoodOrderRequestListPacket());
+    }
+
+    public void setData(FoodOrderListPacket packet) {
+        FoodOrderSnapshot snap = listAccumulator.accept(packet);
+        if (snap == null) return;
+        entries.clear(); entries.addAll(snap.entries());
+        for (FoodOrderEntry e : entries) {
+            Item item = e.stack().getItem();
+            searchIndex.computeIfAbsent(item, ignored -> {
+                var key = ForgeRegistries.ITEMS.getKey(item);
+                return new FoodOrderSearchIndex(e.stack().getHoverName().getString(), key == null ? "" : key.toString());
+            });
+        }
+        sources = snap.sources(); totalUneaten = snap.totalUneaten(); totalOrderable = snap.totalOrderable();
+        indexing = snap.indexing(); partial = snap.partial(); epoch = snap.epoch();
+        receivedAt = System.currentTimeMillis(); loading = false;
+        rebuild(true);
+    }
+
+    private void rebuild(boolean preservePosition) {
+        List<String> terms = FoodOrderSearchIndex.queryTerms(searchBox == null ? "" : searchBox.getValue());
+        FoodOrderEntry prev = selectedEntry();
+        shown.clear();
+        for (FoodOrderEntry e : entries) {
+            if (viewMode == FoodOrderViewMode.ORDERABLE && !e.orderable()) continue;
+            if (viewMode == FoodOrderViewMode.FAVORITES && !isFavorite(e)) continue;
+            if (!terms.isEmpty() && !searchIndex.get(e.stack().getItem()).matches(terms)) continue;
+            shown.add(e);
+        }
+        Comparator<FoodOrderEntry> favFirst = Comparator.comparing(e -> !isFavorite(e));
+        if (viewMode == FoodOrderViewMode.NUTRITION) {
+            Map<FoodOrderEntry, Integer> nut = new IdentityHashMap<>();
+            for (FoodOrderEntry e : shown) {
+                var info = FoodOrderFoodInfo.from(e.stack(), minecraft == null ? null : minecraft.player);
+                nut.put(e, info == null ? -1 : info.nutrition());
+            }
+            shown.sort(Comparator.comparingInt((FoodOrderEntry e) -> nut.get(e)).reversed().thenComparing(favFirst));
+        } else {
+            shown.sort(favFirst);
+        }
+        selected = -1;
+        if (prev != null) {
+            for (int i = 0; i < shown.size(); i++) if (shown.get(i).stack().getItem() == prev.stack().getItem()) { selected = i; break; }
+        }
+        listScroll.setMaxOffset(Math.max(0, shown.size() - visibleRows()));
+        if (!preservePosition) listScroll.reset();
+        lastClicked = -1; lastClickAt = 0L; detailEntry = null; detailScroll.reset();
+        if (filterDropdown != null) filterDropdown.setMode(viewMode);
+        updateButtons();
+    }
+
+    private boolean isFavorite(FoodOrderEntry e) { return favorites.contains(ForgeRegistries.ITEMS.getKey(e.stack().getItem())); }
+
+    private void toggleFavorite() {
+        FoodOrderEntry e = selectedEntry();
+        if (e == null) return;
+        var key = ForgeRegistries.ITEMS.getKey(e.stack().getItem());
+        if (!favorites.toggle(key)) return;
+        try { if (favoritesPath != null) favorites.save(favoritesPath); }
+        catch (IOException ex) {
+            favorites.toggle(key);
+            RsiCore.LOGGER.warn("[RSI-FoodOrder] 保存食物收藏失败，路径 {}", favoritesPath, ex);
+            if (minecraft != null && minecraft.player != null) {
+                minecraft.player.displayClientMessage(Component.translatable("rsi.food_order.favorite.save_failed"), true);
+            }
+        }
+        rebuild(false);
+    }
+
+    private void updateButtons() {
+        FoodOrderEntry cur = selectedEntry();
+        if (orderOneButton != null) orderOneButton.active = cur != null && cur.orderable();
+        if (orderAllButton != null) {
+            orderAllButton.active = totalOrderable > 0 && !loading;
+            orderAllButton.setMessage(Component.translatable("rsi.food_order.order_all").append(" (" + totalOrderable + ")"));
+        }
+        if (bookmarkButton != null) {
+            bookmarkButton.visible = bookmarkButton.active = cur != null;
+            bookmarkButton.setFavorite(cur != null && isFavorite(cur));
+        }
+    }
+
+    @Override
+    public void render(PoseStack g, int mx, int my, float pt) {
+        renderBackground(g);
+        FoodOrderTheme.panel(g, panel.x(), panel.y(), panel.w(), panel.h());
+        FoodOrderTheme.header(g, font, title, panel.x(), panel.y(), panel.w(), HEADER_H);
+        String src = sources.getString();
+        src = font.plainSubstrByWidth(src.isEmpty() ? "-" : src, Math.max(0, panel.w() - 80));
+        com.huanghuang.rsintegration.port.Draw.drawString(g, font, src, panel.right() - 60 - font.width(src), panel.y() + 27, FoodOrderTheme.TEXT_DIM, false);
+
+        renderSearchRow(g);
+        renderList(g, mx, my);
+        renderDetail(g);
+        if (loading) {
+            com.huanghuang.rsintegration.port.Draw.drawString(g, font, Component.translatable("rsi.food_order.loading"), listRect.x() + 6, listRect.y() + 6, FoodOrderTheme.TEXT_DIM, false);
+            if (System.currentTimeMillis() - receivedAt > TIMEOUT_MS) {
+                com.huanghuang.rsintegration.port.Draw.drawString(g, font, Component.translatable("rsi.food_order.timeout"), listRect.x() + 6, listRect.y() + 18, FoodOrderTheme.BAD, false);
+            }
+        }
+        super.render(g, mx, my, pt);
+        if (filterDropdown != null && filterDropdown.isExpanded()) { filterDropdown.renderPopup(g, mx, my); return; }
+        int hovered = indexAt(mx, my);
+        if (hovered >= 0) com.huanghuang.rsintegration.port.Draw.renderTooltip(g, font, shown.get(hovered).stack(), mx, my);
+        else renderDetailTooltip(g, mx, my);
+    }
+
+    private void renderSearchRow(PoseStack g) {
+        int x = listRect.x(), y = panel.y() + 42, w = Math.max(30, listRect.w() - 70);
+        com.huanghuang.rsintegration.port.Draw.fill(g, x - 1, y - 1, x + w + 1, y + 17, FoodOrderTheme.CARD_EDGE);
+        com.huanghuang.rsintegration.port.Draw.fill(g, x, y, x + w, y + 16, FoodOrderTheme.SLOT_BG);
+        com.huanghuang.rsintegration.port.Draw.fill(g, x, y, x + w, y + 1, FoodOrderTheme.CARD_EDGE);
+        int ix = x + 4, iy = y + 5;
+        com.huanghuang.rsintegration.port.Draw.fill(g, ix, iy, ix + 5, iy + 1, FoodOrderTheme.TEXT_DIM);
+        com.huanghuang.rsintegration.port.Draw.fill(g, ix, iy + 4, ix + 5, iy + 5, FoodOrderTheme.TEXT_DIM);
+        com.huanghuang.rsintegration.port.Draw.fill(g, ix, iy + 1, ix + 1, iy + 4, FoodOrderTheme.TEXT_DIM);
+        com.huanghuang.rsintegration.port.Draw.fill(g, ix + 4, iy + 1, ix + 5, iy + 4, FoodOrderTheme.TEXT_DIM);
+        com.huanghuang.rsintegration.port.Draw.fill(g, ix + 4, iy + 4, ix + 6, iy + 6, FoodOrderTheme.TEXT_DIM);
+    }
+
+    private void renderList(PoseStack g, int mx, int my) {
+        FoodOrderTheme.listFrame(g, listRect.x(), listRect.y(), listRect.w(), listRect.h());
+        int rows = visibleRows();
+        listScroll.setMaxOffset(Math.max(0, shown.size() - rows));
+        com.huanghuang.rsintegration.port.Draw.enableScissor(g, listRect.x(), listRect.y(), listRect.right(), listRect.bottom());
+        for (int row = 0; row < rows; row++) {
+            int idx = listScroll.offset() + row;
+            if (idx >= shown.size()) break;
+            FoodOrderEntry e = shown.get(idx);
+            int ry = listRect.y() + row * ROW_H;
+            boolean hov = mx >= listRect.x() && mx < listRect.right() && my >= ry && my < ry + ROW_H;
+            if (idx == selected) {
+                com.huanghuang.rsintegration.port.Draw.fill(g, listRect.x(), ry, listRect.right(), ry + ROW_H, FoodOrderTheme.ROW_SEL);
+                com.huanghuang.rsintegration.port.Draw.fill(g, listRect.x(), ry, listRect.x() + 2, ry + ROW_H, FoodOrderTheme.ACCENT);
+            } else if (hov) com.huanghuang.rsintegration.port.Draw.fill(g, listRect.x(), ry, listRect.right(), ry + ROW_H, FoodOrderTheme.ROW_HOVER);
+            if (row > 0) com.huanghuang.rsintegration.port.Draw.fill(g, listRect.x() + 4, ry, listRect.right() - 4, ry + 1, FoodOrderTheme.LINE);
+            com.huanghuang.rsintegration.port.Draw.renderItem(g, e.stack(), listRect.x() + 5, ry + 2);
+            if (isFavorite(e)) {
+                com.huanghuang.rsintegration.port.Draw.fill(g, listRect.x() + 22, ry + 3, listRect.x() + 25, ry + 9, FoodOrderTheme.ACCENT);
+                com.huanghuang.rsintegration.port.Draw.fill(g, listRect.x() + 22, ry + 9, listRect.x() + 23, ry + 11, FoodOrderTheme.ACCENT);
+                com.huanghuang.rsintegration.port.Draw.fill(g, listRect.x() + 24, ry + 9, listRect.x() + 25, ry + 11, FoodOrderTheme.ACCENT);
+            }
+            String st = Component.translatable(e.kind().statusKey()).getString();
+            int sw = font.width(st), sx = listRect.right() - 5 - sw;
+            com.huanghuang.rsintegration.port.Draw.fill(g, sx - 3, ry + 4, listRect.right() - 2, ry + 15, FoodOrderTheme.PANEL_TOP);
+            com.huanghuang.rsintegration.port.Draw.drawString(g, font, st, sx, ry + 6, FoodOrderTheme.statusColor(e.kind()), false);
+            com.huanghuang.rsintegration.port.Draw.drawString(g, font, font.plainSubstrByWidth(e.stack().getHoverName().getString(), Math.max(0, listRect.w() - 40 - sw)),
+                    listRect.x() + 26, ry + 6, FoodOrderTheme.TEXT, false);
+        }
+        if (shown.isEmpty() && !loading) {
+            FoodOrderTheme.emptyArt(g, listRect.x() + listRect.w() / 2, listRect.y() + listRect.h() / 2 - 10);
+            Component empty = Component.translatable("rsi.food_order.empty");
+            com.huanghuang.rsintegration.port.Draw.drawString(g, font, empty, listRect.x() + (listRect.w() - font.width(empty)) / 2, listRect.y() + listRect.h() / 2 + 8, FoodOrderTheme.TEXT_DIM, false);
+        }
+        com.huanghuang.rsintegration.port.Draw.disableScissor(g);
+        FoodOrderTheme.scrollbar(g, listRect.right() - 4, listRect.y() + 1, listRect.h() - 2, listScroll.offset(), shown.size(), rows);
+    }
+
+    private void renderDetail(PoseStack g) {
+        FoodOrderTheme.card(g, detailRect.x(), detailRect.y(), detailRect.w(), detailRect.h());
+        FoodOrderEntry e = selectedEntry();
+        if (e != null) {
+            com.huanghuang.rsintegration.port.Draw.drawString(g, font, font.plainSubstrByWidth(e.stack().getHoverName().getString(), detailRect.w() - 12),
+                    detailRect.x() + 5, detailRect.y() + 5, FoodOrderTheme.TITLE, false);
+            FoodOrderTheme.divider(g, detailRect.x() + 5, detailRect.y() + 18, detailRect.w() - 10);
+            int slotY = detailRect.y() + 23;
+            FoodOrderTheme.slot(g, detailRect.x() + 5, slotY, SLOT, false);
+            com.huanghuang.rsintegration.port.Draw.renderItem(g, e.stack(), detailRect.x() + 6, slotY + 1);
+            com.huanghuang.rsintegration.port.Draw.drawString(g, font, font.plainSubstrByWidth(Component.translatable(e.kind().statusKey()).getString(), detailRect.w() - SLOT - 18),
+                    detailRect.x() + SLOT + 11, slotY + 5, FoodOrderTheme.statusColor(e.kind()), false);
+
+            int cw = Math.max(20, detailRect.w() - 18);
+            int mods = (Screen.hasShiftDown() ? 1 : 0) | (Screen.hasControlDown() ? 2 : 0) | (Screen.hasAltDown() ? 4 : 0);
+            long now = System.currentTimeMillis();
+            if (e != detailEntry || cw != detailLineWidth || mods != detailModifiers || now - detailUpdatedAt >= 500L) {
+                boolean changed = e != detailEntry;
+                List<ClientTooltipComponent> lines = new ArrayList<>(FoodOrderTooltip.gather(minecraft, font, e.stack(), cw, height));
+                addDetailLines(lines, Component.translatable("rsi.food_order.materials.status"), FoodOrderTheme.TITLE, cw);
+                addDetailLines(lines, e.detail(), FoodOrderTheme.TEXT_DIM, cw);
+                detailLines = List.copyOf(lines); detailEntry = e; detailLineWidth = cw; detailModifiers = mods; detailUpdatedAt = now;
+                if (changed) detailScroll.reset();
+            }
+            int contentH = FoodOrderTooltip.height(detailLines, font, cw);
+            int vpH = detailContentBottom() - detailContentY();
+            detailScroll.setExtent(contentH, vpH);
+            FoodOrderTooltip.render(g, font, detailLines, detailRect.x() + 5, detailContentY(), cw, vpH, detailScroll.offset());
+            FoodOrderTheme.scrollbar(g, detailRect.right() - 5, detailContentY(), vpH, detailScroll.offset(), contentH, vpH);
+        } else {
+            if (!loading && !shown.isEmpty()) FoodOrderTheme.sectionLabel(g, font, Component.translatable("rsi.food_order.detail_hint"), detailRect.x() + 1, detailRect.y() + 6, FoodOrderTheme.TEXT_DIM);
+            if (indexing) FoodOrderTheme.sectionLabel(g, font, Component.translatable("rsi.food_order.indexing"), detailRect.x() + 1, detailRect.y() + 20, FoodOrderTheme.TEXT_DIM);
+        }
+        if (partial) {
+            com.huanghuang.rsintegration.port.Draw.drawString(g, font, font.plainSubstrByWidth(Component.translatable("rsi.food_order.partial").getString(), detailRect.w() - 10),
+                    detailRect.x() + 5, detailRect.bottom() - 12, FoodOrderTheme.TEXT_DIM, false);
+        }
+        com.huanghuang.rsintegration.port.Draw.drawString(g, font, Component.translatable("rsi.food_order.summary", totalUneaten, totalOrderable),
+                panel.x() + 9, buttonY - 11, FoodOrderTheme.TEXT_DIM, false);
+    }
+
+    private void addDetailLines(List<ClientTooltipComponent> lines, Component text, int color, int width) {
+        for (FormattedCharSequence seq : font.split(text.copy().withStyle(s -> s.withColor(color & 0xFFFFFF)), width)) {
+            lines.add(ClientTooltipComponent.create(seq));
+        }
+    }
+
+    private void renderDetailTooltip(PoseStack g, int mx, int my) {
+        FoodOrderEntry e = selectedEntry();
+        if (e == null) return;
+        if (new UiRect(detailRect.x() + 5, detailRect.y() + 23, SLOT, SLOT).contains(mx, my)) com.huanghuang.rsintegration.port.Draw.renderTooltip(g, font, e.stack(), mx, my);
+        else if (e.recipeId() != null && new UiRect(detailRect.x(), detailRect.y(), detailRect.w(), 18).contains(mx, my)) {
+            com.huanghuang.rsintegration.port.Draw.renderTooltip(g, font, SharedText.RECIPE.text(e.recipeId().toString()), mx, my);
+        }
+    }
+
+    private FoodOrderEntry selectedEntry() { return selected >= 0 && selected < shown.size() ? shown.get(selected) : null; }
+    private int detailContentY() { return detailRect.y() + 48; }
+    private int detailContentBottom() { return Math.max(detailContentY() + 10, detailRect.bottom() - 38); }
+    private int visibleRows() { return Math.max(1, listRect.h() / ROW_H); }
+
+    private int indexAt(double mx, double my) {
+        if (!listRect.contains(mx, my)) return -1;
+        int row = (int) ((my - listRect.y()) / ROW_H);
+        int idx = listScroll.offset() + row;
+        return idx >= 0 && idx < shown.size() && row < visibleRows() ? idx : -1;
+    }
+
+    @Override
+    public boolean mouseClicked(double mx, double my, int button) {
+        if (searchBox != null && !searchBox.isMouseOver(mx, my)) {
+            searchBox.setFocus(false);
+            if (getFocused() == searchBox) setFocused(null);
+        }
+        if (filterDropdown != null && filterDropdown.isExpanded()) {
+            if (filterDropdown.mouseClicked(mx, my, button)) return true;
+            if (getFocused() == filterDropdown) setFocused(null);
+        }
+        if (super.mouseClicked(mx, my, button)) return true;
+        int idx = indexAt(mx, my);
+        if (button == 0 && idx >= 0) {
+            if (selected != idx) { detailEntry = null; detailScroll.reset(); }
+            long now = System.currentTimeMillis();
+            selected = idx;
+            if (idx == lastClicked && now - lastClickAt < 250L) orderSelected();
+            lastClicked = idx; lastClickAt = now;
+            updateButtons();
+            return true;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean mouseScrolled(double mx, double my, double delta) {
+        if (filterDropdown != null && filterDropdown.isExpanded()) return filterDropdown.mouseScrolled(mx, my, delta);
+        if (listRect.contains(mx, my)) { listScroll.wheel(delta, 2); return true; }
+        if (selectedEntry() != null && mx >= detailRect.x() && mx < detailRect.right() && my >= detailContentY() && my < detailContentBottom()) {
+            detailScroll.wheel(delta, 20); return true;
+        }
+        return super.mouseScrolled(mx, my, delta);
+    }
+
+    @Override
+    public boolean keyPressed(int key, int scan, int mods) {
+        if (filterDropdown != null && (filterDropdown.isExpanded() || filterDropdown.isFocused()) && filterDropdown.keyPressed(key, scan, mods)) return true;
+        if (searchBox != null && searchBox.isFocused()) return super.keyPressed(key, scan, mods);
+        if (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER) { orderSelected(); return true; }
+        if (key == GLFW.GLFW_KEY_R && Screen.hasControlDown()) { requestRefresh(); return true; }
+        return super.keyPressed(key, scan, mods);
+    }
+
+    @Override public boolean isPauseScreen() { return false; }
+
+    private void orderSelected() {
+        FoodOrderEntry e = selectedEntry();
+        if (e != null && e.orderable()) {
+            NetworkHandler.CHANNEL.sendToServer(new FoodOrderSubmitPacket(e.stack().copy(), false, e.recipeId(), epoch));
+        }
+    }
+}

@@ -1,0 +1,34 @@
+package com.huanghuang.rsintegration.reflection.probes;
+
+
+import com.huanghuang.rsintegration.reflection.contract.ContractRegistry;
+import com.huanghuang.rsintegration.util.ModIds;
+
+@ModReflection(modId = ModIds.MALUM, description = "Malum spirit altar/crucible system")
+public final class MalumReflection {
+
+    private static final String MOD = ModIds.MALUM;
+
+    public static volatile Class<?> spiritAltarBEClass;
+    public static volatile Class<?> crucibleBEClass;
+    public static volatile Class<?> ingredientWithCountClass;
+    public static volatile Class<?> runicWorkbenchBEClass;
+    public static volatile Class<?> altarCraftingHelperClass;
+    public static volatile Class<?> spiritInfusionRecipeClass;
+
+
+    static {
+        register("com.sammy.malum.common.block.curiosities.spirit_altar.SpiritAltarBlockEntity", "spiritAltarBEClass");
+        register("com.sammy.malum.common.block.curiosities.spirit_crucible.SpiritCrucibleCoreBlockEntity", "crucibleBEClass");
+        register("team.lodestar.lodestone.systems.recipe.IngredientWithCount", "ingredientWithCountClass");
+        register("com.sammy.malum.common.block.curiosities.runic_workbench.RunicWorkbenchBlockEntity", "runicWorkbenchBEClass");
+        register("com.sammy.malum.common.block.curiosities.spirit_altar.AltarCraftingHelper", "altarCraftingHelperClass");
+        register("com.sammy.malum.common.recipe.SpiritInfusionRecipe", "spiritInfusionRecipeClass");
+    }
+
+    private static void register(String className, String fieldName) {
+        ContractRegistry.registerClass(MOD, MalumReflection.class, className, fieldName, true);
+    }
+
+    public static boolean isAvailable() { return spiritAltarBEClass != null; }
+}

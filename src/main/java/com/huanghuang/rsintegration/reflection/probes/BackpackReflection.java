@@ -1,0 +1,37 @@
+package com.huanghuang.rsintegration.reflection.probes;
+
+import java.lang.reflect.Field;
+
+import com.huanghuang.rsintegration.reflection.contract.ContractRegistry;
+import com.huanghuang.rsintegration.reflection.contract.ReflectionContract;
+import com.huanghuang.rsintegration.util.ModIds;
+
+@ModReflection(modId = ModIds.SOPHISTICATED_BACKPACKS + "+" + ModIds.BETTER_COMBAT,
+               description = "Sophisticated Backpacks + Better Combat integration")
+public final class BackpackReflection {
+
+    private static final String MOD = ModIds.SOPHISTICATED_BACKPACKS;
+
+    public static volatile Class<?> backpackBEClass;
+    public static volatile Class<?> playerAttackHelperClass;
+
+
+    static {
+        register("net.p3pp3rf1y.sophisticatedbackpacks.backpack.BackpackBlockEntity", "backpackBEClass");
+        // PlayerAttackHelper is from bettercombat, not sophisticatedbackpacks
+        try {
+            Field targetField = BackpackReflection.class.getDeclaredField("playerAttackHelperClass");
+            ContractRegistry.register(new ReflectionContract(ModIds.BETTER_COMBAT, "PlayerAttackHelper",
+                    "net.bettercombat.logic.PlayerAttackHelper", false));
+            ContractRegistry.registerTarget("PlayerAttackHelper", targetField);
+        } catch (NoSuchFieldException e) {
+            throw new RuntimeException("BackpackReflection field not found: playerAttackHelperClass", e);
+        }
+    }
+
+    private static void register(String className, String fieldName) {
+        ContractRegistry.registerClass(MOD, BackpackReflection.class, className, fieldName, true);
+    }
+
+    public static boolean isAvailable() { return backpackBEClass != null; }
+}

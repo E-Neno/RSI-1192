@@ -1,0 +1,72 @@
+# Gradle
+/port-libs/
+/*.log
+/smoke/
+/dist/
+.gradle/
+build/
+bin/
+output/
+!gradle/wrapper/gradle-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.run/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 本地美术源文件、绘图脚本与预览输出（不提交）
+/art/
+/tools/
+
+# Minecraft
+run/
+logs/
+/rsi/cache/
+
+# 本地依赖默认忽略，只显式跟踪构建所需的 JAR 和许可文件。
+/libs/
+
+# Claude Code local tooling state
+.claude/
+
+# Local agent tooling state
+.agent/
+.agents/
+# 本地开发约束文件，保留在工作区而不提交
+/AGENTS.md
+# 本机依赖版本与离线打包快捷入口
+/build-release.bat
+
+# 文档目录：保留更新公告、使用指南、发布文案、API 文档、配置示例及指定设计说明
+/docs/*
+!/docs/announcements/
+!/docs/announcements/**
+!/docs/guide/
+!/docs/guide/**
+!/docs/publishing/
+!/docs/publishing/**
+!/docs/api/
+!/docs/api/**
+!/docs/config/
+!/docs/config/**
+!/docs/GOETY_COMPATIBILITY.md
+!/docs/development/
+/docs/development/*
+!/docs/development/network-output-reception.md
+
+# 本地分析报告不入库，即使以后调整上面的文档白名单也继续忽略
+/docs/report/
+
+# 公告 TXT 版本仅保留在本地
+/docs/announcements/*.txt

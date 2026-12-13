@@ -1,0 +1,127 @@
+package com.huanghuang.rsintegration.machine.client;
+
+
+
+import com.huanghuang.rsintegration.network.machine.RSBindingSyncRequestPacket;
+import com.huanghuang.rsintegration.core.RsiCore;
+import com.huanghuang.rsintegration.client.input.GuiNavStack;
+import com.huanghuang.rsintegration.machine.MachineSlotType;
+import com.huanghuang.rsintegration.machine.client.data.BindingCache;
+import com.huanghuang.rsintegration.network.binding.model.BindingInfo;
+import com.huanghuang.rsintegration.feature.resonance.backpack.OpenResonanceBackpackPacket;
+import com.huanghuang.rsintegration.network.packet.NetworkHandler;
+import com.huanghuang.rsintegration.crafting.ui.CraftWorkspaceNavigation;
+
+import java.util.List;
+import net.minecraftforge.fml.ModList;
+
+/** Handles machine tab click events and dispatches GUI open requests. */
+public final class MachineTabHandler {
+
+    private static final List<BindingInfo> EMPTY = List.of();
+    private static int hoveredTabIndex = -1;
+    private static boolean machineCenterHovered;
+    private static boolean resonanceBackpackHovered;
+    private static long lastClickTime;
+    private static long lastBindingSyncRequest;
+    private static final long CLICK_COOLDOWN_MS = 500; // prevent GUI DDoS
+
+    private MachineTabHandler() {}
+
+    /** Get all bound machines regardless of threshold (for Hub mode), filtered by whitelist. */
+    public static List<BindingInfo> getAllMachines() {
+        return MachineEntryPolicy.selectableMachines();
+    }
+
+    /** P 管理页使用的完整绑定列表，不受 GUI 和自动化黑名单过滤。 */
+    public static List<BindingInfo> getAllBoundMachinesForManagement() {
+        return BindingCache.getInstance().getAll();
+    }
+
+    public static int getHoveredTabIndex() { return hoveredTabIndex; }
+
+    public static void setHoveredTabIndex(int idx) { hoveredTabIndex = idx; }
+
+    public static boolean isMachineCenterHovered() { return machineCenterHovered; }
+
+    public static void setMachineCenterHovered(boolean hovered) { machineCenterHovered = hovered; }
+
+    public static void openMachineCenter() {
+        CraftWorkspaceNavigation.openGuiMachines();
+    }
+
+    /** 请求服务端权威绑定快照，避免每个终端界面自行扫描背包。 */
+    public static void requestBindingSync() {
+        long now = System.currentTimeMillis();
+        if (now - lastBindingSyncRequest < 1000L) return;
+        lastBindingSyncRequest = now;
+        if (ModList.get().isLoaded("refinedstorage")
+                || ModList.get().isLoaded("beyonddimensions")) {
+            NetworkHandler.CHANNEL.sendToServer(new RSBindingSyncRequestPacket());
+        }
+    }
+
+    public static void toggleMachineCenter() {
+        List<BindingInfo> all = getAllMachines();
+        if (!all.isEmpty()) MachineHub.toggle(all);
+    }
+
+    public static boolean isResonanceBackpackHovered() { return resonanceBackpackHovered; }
+
+    public static void setResonanceBackpackHovered(boolean hovered) { resonanceBackpackHovered = hovered; }
+
+    /** Open the Resonance Backpack GUI. Called when Resonance Backpack side button is clicked. */
+    public static void toggleResonanceBackpack() {
+        toggleResonanceBackpack(false);
+    }
+
+    /** Open the backend-local resonance space from a terminal-specific button. */
+    public static void toggleResonanceBackpack(boolean preferBeyondDimensions) {
+        RsiCore.LOGGER.info("[RSI-Backpack] Button clicked, sending open packet to server");
+        NetworkHandler.CHANNEL.sendToServer(new OpenResonanceBackpackPacket(preferBeyondDimensions));
+    }
+
+    /** Handle a click on a machine tab. Sends the OpenBoundMachineGuiPacket to server. */
+    public static void onClick(BindingInfo info) {
+        if (info == null) return;
+        if (!MachineEntryPolicy.isSelectable(info)) return;
+        if (!checkCooldown()) return;
+        RsiCore.LOGGER.debug("[RSI-MachineTab] Clicked: {}", info.displayName());
+        if (MachineActionTransport.backendOf(info) == MachineActionTransport.Backend.REFINED_STORAGE) {
+            GuiNavStack.pushCurrent();
+        }
+        MachineActionTransport.open(info);
+    }
+
+    /** Send collect-output packet for a Quick-type machine. */
+    public static void onCollect(BindingInfo info, boolean toRS) {
+        if (info == null) return;
+        if (!checkCooldown()) return;
+        RsiCore.LOGGER.debug("[RSI-MachineTab] Collect: {} toRS={}", info.displayName(), toRS);
+        MachineActionTransport.collect(info, toRS);
+    }
+
+    /** Send insert-item packet for a Quick-type machine. */
+    public static void onInsert(BindingInfo info, MachineSlotType slot) {
+        if (info == null) return;
+        if (!checkCooldown()) return;
+        RsiCore.LOGGER.debug("[RSI-MachineTab] Insert: {} slot={}", info.displayName(), slot);
+        MachineActionTransport.insert(info, slot);
+    }
+
+    /** Remove a machine from the connector that supplied this Hub entry. */
+    public static boolean onUnbind(BindingInfo info) {
+        if (info == null) return false;
+        if (!checkCooldown()) return false;
+        RsiCore.LOGGER.debug("[RSI-MachineTab] Unbind: {}", info.displayName());
+        MachineActionTransport.unbind(info);
+        return true;
+    }
+
+    private static boolean checkCooldown() {
+        long now = System.currentTimeMillis();
+        if (now - lastClickTime < CLICK_COOLDOWN_MS) return false;
+        lastClickTime = now;
+        return true;
+    }
+}

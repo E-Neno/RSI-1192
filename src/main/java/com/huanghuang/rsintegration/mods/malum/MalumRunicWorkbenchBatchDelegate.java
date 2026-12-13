@@ -1,0 +1,385 @@
+package com.huanghuang.rsintegration.mods.malum;
+
+import com.huanghuang.rsintegration.crafting.graph.MaterialAccess;
+import com.huanghuang.rsintegration.crafting.endpoint.resolver.CraftEndpointSelection;
+import com.huanghuang.rsintegration.crafting.recipe.ops.RecipeIngredients;
+import com.huanghuang.rsintegration.util.ServerLevelLookup;
+import com.huanghuang.rsintegration.crafting.CraftChatNotifier;
+import com.huanghuang.rsintegration.crafting.batch.OperationOutputSource;
+import com.huanghuang.rsintegration.crafting.batch.MaterialPlan;
+import java.lang.reflect.Field;
+import com.huanghuang.rsintegration.core.RsiCore;
+import com.huanghuang.rsintegration.crafting.service.InstantBatchDelegate;
+import com.huanghuang.rsintegration.reflection.probes.MalumReflection;
+import com.huanghuang.rsintegration.crafting.ExtractionLedger;
+import com.huanghuang.rsintegration.crafting.consumption.IngredientSpec;
+import com.huanghuang.rsintegration.recipe.ModRecipeHandlers;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.crafting.Recipe;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraftforge.common.util.LazyOptional;
+import net.minecraftforge.items.IItemHandler;
+import net.minecraftforge.items.ItemHandlerHelper;
+import org.jetbrains.annotations.NotNull;
+import net.minecraftforge.common.capabilities.ForgeCapabilities;
+import javax.annotation.Nullable;
+import java.util.ArrayList;
+import java.util.List;
+
+/** Batch delegate for Malum Runic Workbench (RuneWorking recipe). */
+public final class MalumRunicWorkbenchBatchDelegate extends InstantBatchDelegate {
+
+    private ServerPlayer player;
+    private ServerLevel myLevel;
+    private ResourceKey<Level> myDim;
+    private BlockPos myPos;
+    private Recipe<?> recipe;
+    private IItemHandler itemHandler;
+    private ItemStack expectedOutput = ItemStack.EMPTY;
+    private boolean craftDone;
+
+    // ── IBatchDelegate ──────────────────────────────────────────────
+
+    @Override
+    public boolean validateAndInit(ServerPlayer player, ResourceLocation recipeId,
+                                   @Nullable ResourceLocation dim, BlockPos pos) {
+        if (!MalumReflection.isAvailable()) {
+            CraftChatNotifier.sendError(player, Component.translatable("rsi.batch.error.mod_missing", "Malum"));
+            return false;
+        }
+
+        ServerLevel level = ServerLevelLookup.resolveLevel(player.server, dim, player);
+        if (level == null) {
+            CraftChatNotifier.sendError(player, Component.translatable("rsi.generic.error.dim_not_found"));
+            return false;
+        }
+        this.myLevel = level;
+        this.myDim = level.dimension();
+        this.myPos = pos;
+        this.player = player;
+
+        Recipe<?> found = level.getRecipeManager().byKey(recipeId).orElse(null);
+        if (found == null) {
+            CraftChatNotifier.sendError(player, Component.translatable("rsi.generic.error.recipe_not_found", recipeId.toString()));
+            return false;
+        }
+        this.recipe = found;
+        this.craftDone = false;
+        this.expectedOutput = ItemStack.EMPTY;
+        resetInstantBatch();
+
+        BlockEntity be = level.getBlockEntity(pos);
+        if (be == null || !MalumReflection.runicWorkbenchBEClass.isInstance(be)) {
+            CraftChatNotifier.sendError(player, Component.translatable("rsi.malum.error.not_runic_workbench"));
+            return false;
+        }
+
+        this.itemHandler = resolveHandler(be);
+        if (itemHandler == null) {
+            CraftChatNotifier.sendError(player, Component.translatable("rsi.malum.error.inventory_error"));
+            return false;
+        }
+
+        // Recover stray items left in the workbench
+        ItemStack existing = itemHandler.getStackInSlot(0);
+        if (!existing.isEmpty()) {
+            returnStrayItem(existing);
+            setSlot(0, ItemStack.EMPTY);
+            be.setChanged();
+        }
+
+        RsiCore.LOGGER.debug("[RSI-Batch-Runic] validateAndInit OK: recipe={}", recipeId);
+        return true;
+    }
+
+    @Override
+    public MaterialPlan materialPlan() {
+        return MaterialPlan.graphSlots(recipeSlots());
+    }
+
+    List<IngredientSpec> recipeSlots() {
+        if (recipe == null) return null;
+        var handler = ModRecipeHandlers.claimFor(recipe).winner();
+        if (handler != null) {
+            return handler.getIngredients(recipe);
+        }
+        return RecipeIngredients.extractIngredientSpecs(recipe);
+    }
+
+    @Override
+    public boolean startSingleOperation(ServerPlayer player) {
+        this.player = player;
+        this.ledger = materialAccess().newLedger();
+        this.usingSharedLedger = false;
+        this.craftDone = false;
+        if (storageEndpoint() == null) {
+            setStorageEndpoint(CraftEndpointSelection.resolveEndpointForCraft(player, myDim, myPos).orElse(null));
+        }
+        this.ledger.setStorageEndpoint(storageEndpoint());
+        if (storageEndpoint() == null && !hasStorageAccess()) return false;
+
+        List<IngredientSpec> specs = recipeSlots();
+        if (specs == null || specs.isEmpty()) return false;
+        // specs order: [primaryInput, secondaryInput]
+        if (specs.size() < 2) return false;
+
+        BlockEntity be = myLevel.getBlockEntity(myPos);
+        if (be == null || !MalumReflection.runicWorkbenchBEClass.isInstance(be)) return false;
+        this.itemHandler = resolveHandler(be);
+        if (itemHandler == null) return false;
+
+        if (!itemHandler.getStackInSlot(0).isEmpty()) return false;
+
+        // Compute expected output before extraction
+        this.expectedOutput = computeResult();
+        if (expectedOutput.isEmpty()) return false;
+
+        // Phase 1: reserve both inputs
+        List<ItemStack> reserved = new ArrayList<>();
+        for (IngredientSpec spec : specs) {
+            if (spec.isEmpty()) continue;
+            ItemStack stack = MaterialAccess.ensureMaterialAvailable(
+                    player, myDim, myPos, spec.ingredient(), spec.count(), ledger);
+            if (stack.isEmpty()) return false; // ledger not committed — nothing lost
+            reserved.add(stack);
+        }
+
+        // Phase 2: commit
+        if (!ledger.commitToEndpoint(storageEndpoint(), player)) return false;
+
+        // Phase 3: execute craft
+        // Place primary on workbench
+        IngredientSpec primary = specs.get(0);
+        ItemStack primaryStack = reserved.get(0);
+        if (primary.count() > primaryStack.getCount()) {
+            // Need more items for the required count
+            primaryStack.setCount(primary.count());
+        }
+        setSlot(0, primaryStack);
+        be.setChanged();
+
+        // Craft is instant — consume primary from slot, produce output
+        ItemStack slotItem = itemHandler.getStackInSlot(0);
+        if (slotItem.getCount() >= primary.count()) {
+            slotItem.shrink(primary.count());
+            if (slotItem.isEmpty()) {
+                setSlot(0, ItemStack.EMPTY);
+            } else {
+                setSlot(0, slotItem);
+            }
+        }
+        // Place output in slot
+        setSlot(0, expectedOutput.copy());
+        be.setChanged();
+
+        this.craftDone = true;
+        RsiCore.LOGGER.debug("[RSI-Batch-Runic] Craft started (instant): recipe={}", recipe.getId());
+        return true;
+    }
+
+    @Override
+    public boolean startPreparedOperation(ServerPlayer player, List<ItemStack> materials,
+                                         ExtractionLedger sharedLedger) {
+        this.player = player;
+        this.ledger = sharedLedger;
+        this.usingSharedLedger = true;
+        if (sharedLedger != null) setStorageEndpoint(sharedLedger.storageEndpoint());
+        if (storageEndpoint() == null) {
+            setStorageEndpoint(CraftEndpointSelection.resolveEndpointForCraft(player, myDim, myPos).orElse(null));
+        }
+        this.craftDone = false;
+
+        BlockEntity be = myLevel.getBlockEntity(myPos);
+        if (be == null || !MalumReflection.runicWorkbenchBEClass.isInstance(be)) return false;
+        this.itemHandler = resolveHandler(be);
+        if (itemHandler == null) return false;
+
+        if (!itemHandler.getStackInSlot(0).isEmpty()) return false;
+
+        this.expectedOutput = scaledCopy(computeResult(), preparedExecutions());
+        if (expectedOutput.isEmpty()) return false;
+
+        List<IngredientSpec> specs = recipeSlots();
+        if (specs == null || specs.size() < 2) return false;
+
+        // Materials order: [primaryInput, secondaryInput]
+        if (materials.size() < 2) return false;
+        IngredientSpec primary = specs.get(0);
+        IngredientSpec secondary = specs.get(1);
+        int executions = preparedExecutions();
+        int requiredPrimary = scaledCount(primary.count(), executions);
+        int requiredSecondary = scaledCount(secondary.count(), executions);
+        if (materials.get(0).getCount() < requiredPrimary
+                || materials.get(1).getCount() < requiredSecondary) return false;
+        ItemStack primaryStack = materials.get(0).copy();
+        if (primaryStack.getCount() < requiredPrimary) {
+            primaryStack.setCount(requiredPrimary);
+        }
+        setSlot(0, primaryStack);
+        be.setChanged();
+
+        // Execute craft: consume primary, place output
+        ItemStack slotItem = itemHandler.getStackInSlot(0);
+        if (slotItem.getCount() >= primary.count()) {
+            slotItem.shrink(primary.count());
+            setSlot(0, slotItem.isEmpty() ? ItemStack.EMPTY : slotItem);
+        }
+        setSlot(0, expectedOutput.copy());
+        be.setChanged();
+
+        this.craftDone = true;
+        RsiCore.LOGGER.debug("[RSI-Batch-Runic] Craft started with materials: recipe={}", recipe.getId());
+        return true;
+    }
+
+    @Override
+    protected boolean isMachineCraftFinished(ServerLevel level, BlockEntity be) {
+        return craftDone;
+    }
+
+    @Override public OperationOutputSource outputSource() {
+        return OperationOutputSource.single(this::takeResult, outputContract());
+    }
+
+    private ItemStack takeResult(ServerPlayer player) {
+        ItemStack result = ItemStack.EMPTY;
+        BlockEntity be = myLevel.getBlockEntity(myPos);
+        if (be != null && MalumReflection.runicWorkbenchBEClass.isInstance(be)) {
+            IItemHandler handler = resolveHandler(be);
+            if (handler != null) {
+                result = handler.getStackInSlot(0).copy();
+                if (!result.isEmpty()) {
+                    setSlot(0, ItemStack.EMPTY);
+                    be.setChanged();
+                }
+            }
+        }
+        craftDone = false;
+        expectedOutput = ItemStack.EMPTY;
+        resetInstantBatch();
+        return result;
+    }
+
+    @Override
+    protected void clearMachineState(BlockEntity be, ServerPlayer player) {
+        craftDone = false;
+        if (MalumReflection.runicWorkbenchBEClass.isInstance(be) && itemHandler != null) {
+            ItemStack slot = itemHandler.getStackInSlot(0);
+            if (!slot.isEmpty()) {
+                // Shared-ledger callers must let the chain refund the committed
+                // reservation exactly once. Record what was physically recovered
+                // instead of inserting it immediately (which would duplicate the
+                // ledger refund). Private-ledger callers still need a direct refund.
+                if (usingSharedLedger) {
+                    recordFailureRecoveredInputs(List.of(slot.copy()));
+                } else {
+                    refundItem(slot);
+                }
+                setSlot(0, ItemStack.EMPTY);
+            }
+            if (usingSharedLedger && failureRecoveredInputs() == null) {
+                recordFailureRecoveredInputs(List.of());
+            }
+            be.setChanged();
+        }
+        resetInstantBatch();
+        reset();
+    }
+
+    @Override
+    public void cleanup(@NotNull ServerPlayer player) {
+        // Clear any leftover from slot 0
+        BlockEntity be = myLevel.getBlockEntity(myPos);
+        if (be != null && !be.isRemoved()) {
+            IItemHandler handler = resolveHandler(be);
+            if (handler != null && !handler.getStackInSlot(0).isEmpty()) {
+                setSlot(0, ItemStack.EMPTY);
+                be.setChanged();
+            }
+        }
+        resetInstantBatch();
+        reset();
+    }
+
+    @Override
+    public BlockPos getMachinePos() { return myPos; }
+
+    // ── helpers ─────────────────────────────────────────────────────
+
+    @Override
+    public boolean canCollectResultWithoutWorldCapture() {
+        return true;
+    }
+
+    private static IItemHandler resolveHandler(BlockEntity be) {
+        LazyOptional<IItemHandler> cap = be.getCapability(
+                ForgeCapabilities.ITEM_HANDLER, null);
+        if (cap.isPresent()) return cap.orElse(null);
+
+        // Fallback: reflection on inventory field
+        try {
+            Field f = be.getClass().getSuperclass().getDeclaredField("inventory");
+            f.setAccessible(true);
+            Object inv = f.get(be);
+            if (inv instanceof IItemHandler handler) return handler;
+        } catch (Exception e) {
+            RsiCore.LOGGER.warn("[RSI-Runic] Inventory fallback reflection failed", e);
+        }
+        return null;
+    }
+
+    private void setSlot(int slot, ItemStack stack) {
+        if (itemHandler == null) return;
+        try {
+            itemHandler.getClass().getMethod("setStackInSlot", int.class, ItemStack.class)
+                    .invoke(itemHandler, slot, stack);
+        } catch (Exception e) {
+            RsiCore.LOGGER.debug("[RSI-Batch-Runic] setSlot failed", e);
+        }
+    }
+
+    private ItemStack computeResult() {
+        return ModRecipeHandlers.tryGetUncachedResultItem(recipe, myLevel.registryAccess());
+    }
+
+    private void returnStrayItem(ItemStack stack) {
+        if (stack.isEmpty()) return;
+        if (storageEndpoint() == null && storageEndpoint() == null) {
+            setStorageEndpoint(CraftEndpointSelection.resolveEndpointForCraft(player, myDim, myPos).orElse(null));
+        }
+        if (storageEndpoint() != null || storageEndpoint() != null) {
+            ItemStack leftover = insertIntoStorage(player, stack, false);
+            if (!leftover.isEmpty() && player != null && !player.hasDisconnected()) {
+                ItemHandlerHelper.giveItemToPlayer(player, leftover);
+            }
+        } else if (player != null && !player.hasDisconnected()) {
+            ItemHandlerHelper.giveItemToPlayer(player, stack.copy());
+        }
+    }
+
+    private void refundItem(ItemStack stack) {
+        if (stack.isEmpty()) return;
+        if (ledger != null && ledger.isCommitted() && (storageEndpoint() != null || storageEndpoint() != null)) {
+            ItemStack leftover = insertIntoStorage(player, stack, false);
+            if (!leftover.isEmpty() && player != null && !player.hasDisconnected()) {
+                ItemHandlerHelper.giveItemToPlayer(player, leftover);
+            }
+        } else if (player != null && !player.hasDisconnected()) {
+            ItemHandlerHelper.giveItemToPlayer(player, stack.copy());
+        }
+    }
+
+    private void reset() {
+        expectedOutput = ItemStack.EMPTY;
+        craftDone = false;
+        setStorageEndpoint(null);
+        itemHandler = null;
+    }
+}

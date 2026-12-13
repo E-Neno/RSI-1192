@@ -1,0 +1,20 @@
+{
+  "sources": [
+    {
+      "type": "single",
+      "resource": "rs_integration:magic/mana"
+    },
+    {
+      "type": "single",
+      "resource": "rs_integration:magic/source"
+    },
+    {
+      "type": "single",
+      "resource": "rs_integration:block/experience_still"
+    },
+    {
+      "type": "single",
+      "resource": "rs_integration:block/experience_flow"
+    }
+  ]
+}

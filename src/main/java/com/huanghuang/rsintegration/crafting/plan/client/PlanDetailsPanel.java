@@ -1,0 +1,1142 @@
+package com.huanghuang.rsintegration.crafting.plan.client;
+
+import com.huanghuang.rsintegration.client.ui.UiDraw;
+import com.huanghuang.rsintegration.client.ui.UiHitLayer;
+import com.huanghuang.rsintegration.client.ui.UiScroll;
+import com.huanghuang.rsintegration.config.PlanUiConfig.Color;
+import com.huanghuang.rsintegration.crafting.MachineSelectionMode;
+import com.huanghuang.rsintegration.crafting.consumption.DemandRole;
+import com.huanghuang.rsintegration.crafting.fluid.client.FluidTokenRenderer;
+import com.huanghuang.rsintegration.crafting.fluid.token.FluidTokenItem;
+import com.huanghuang.rsintegration.crafting.model.IngredientKey;
+import com.huanghuang.rsintegration.crafting.plan.IntegrationDiagnostic;
+import com.huanghuang.rsintegration.crafting.plan.ParallelPlan;
+import com.huanghuang.rsintegration.crafting.plan.PlanMaterialBill;
+import com.huanghuang.rsintegration.crafting.plan.PlanOutcome;
+import com.huanghuang.rsintegration.crafting.plan.PlanResponse;
+import com.huanghuang.rsintegration.crafting.plan.PlanStep;
+import com.huanghuang.rsintegration.crafting.tree.PlanTreeNode;
+import com.huanghuang.rsintegration.crafting.tree.RecipePreviewRenderer;
+import com.huanghuang.rsintegration.crafting.ui.PlanFlatEditBox;
+import com.huanghuang.rsintegration.crafting.ui.PlanTooltips;
+import com.huanghuang.rsintegration.crafting.ui.PlanUiDraw;
+import com.huanghuang.rsintegration.crafting.ui.PlanWorkspaceChrome;
+import com.huanghuang.rsintegration.crafting.ui.PlanWorkspaceLayout.Rect;
+import net.minecraft.ChatFormatting;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Font;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.huanghuang.rsintegration.port.EditBox;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.core.Registry;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.TextColor;
+import net.minecraft.network.chat.contents.TranslatableContents;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.item.ItemStack;
+import org.lwjgl.glfw.GLFW;
+
+import javax.annotation.Nullable;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.IntConsumer;
+import java.util.function.Supplier;
+
+/** Dual-state right inspector panel: Order Configuration (Summary) and Step/Material Detail + Recipe/Variant subpages. */
+public final class PlanDetailsPanel {
+    private enum Mode { SUMMARY, DETAIL }
+    private enum Severity { ERROR, WARNING, INFO }
+
+    public interface MachineControl {
+        MachineSelectionMode mode();
+        int selectedIndex();
+        void selectMode(MachineSelectionMode mode);
+        void selectCandidate(int index);
+        void openTarget();
+    }
+
+    public record OrderControls(
+            boolean showQuantity, int currentRepeat, long maxCraftable, @Nullable EditBox repeatCountBox,
+            Runnable decQty, Runnable incQty, IntConsumer applyOffset, Runnable applyMax,
+            Runnable focusRepeatBox, Runnable openQtyPopover, boolean qtyPopoverOpen,
+            boolean showModeAndDest, String modeLabel, boolean prepareMode, Runnable toggleMode,
+            String destLabel, boolean destToPlayer, Runnable toggleDest, Runnable cycleStorage, boolean canCycleStorage,
+            boolean showSourcesAndMachines, String sourcesSummary, boolean sourcesOpen, Runnable toggleSources,
+            String machineSummary, int readyMachines, int totalMachines, boolean machinesOpen,
+            boolean canOpenMachineGui, Runnable toggleMachines, Runnable openMachineGui
+    ) {}
+
+    public record Bounds(int x, int y, int width, int height) {
+        public boolean contains(double mx, double my) { return mx >= x && mx < x + width && my >= y && my < y + height; }
+    }
+
+    private record ConditionRow(String title, String detail, Severity severity, Color color, @Nullable PlanTreeNode target) {}
+    private record ConsumerEntry(PlanTreeNode stepNode, long amountUsed, String machineLabel, boolean hasAlt) {}
+    private record VariantRow(ItemStack stack, String title, String detail, Color color) {}
+
+    private static final Set<String> ERROR_KEYS = Set.of(
+            "rsi.cooler.fuel_shortage", "rsi.fa.warn.tier_insufficient", "rsi.fa.warn.essence_slot_empty",
+            "rsi.goety.warn.no_ready_altar", "rsi.goety.warn.altar_candidate_unavailable",
+            "rsi.goety.warn.totem_souls_insufficient", "rsi.goety.warn.bound_altar_invalid",
+            "rsi.goety.warn.research_check_failed", "rsi.goety.warn.prerequisite_check_failed");
+    private static final Set<String> INFO_KEYS = Set.of(
+            "rsi.plan.machine_single_variant", "rsi.botania.warn.total_mana_required",
+            "rsi.ars_nouveau.warn.total_source_required", "rsi.goety.warn.total_ritual_souls_required",
+            "rsi.goety.warn.soul_plan", "rsi.goety.warn.total_totem_souls_required",
+            "rsi.fa.warn.essence_required", "rsi.fa.warn.tier_required");
+
+    private final Font font;
+    private final PlanWorkspaceChrome chrome;
+    private final RecipeCandidatePanel recipes;
+    @Nullable private final RecipePreviewRenderer recipePreview;
+    private final Function<PlanTreeNode, PlanTreeNode> candidateContext;
+    private final BiConsumer<PlanTreeNode, ItemStack> onMaterial;
+    private final Consumer<PlanTreeNode> onLocateInTree;
+    private final BiConsumer<ItemStack, Long> onBookmark;
+    private final Runnable bookmarkAll, recheck;
+    private final BooleanSupplier waiting;
+    private final Consumer<ResourceLocation> openRecipe;
+    private final EditBox search;
+    private final UiHitLayer hitLayer = new UiHitLayer();
+    private final UiScroll mainScroll = new UiScroll(), variantScroll = new UiScroll();
+    private final Map<IngredientKey, List<ConsumerEntry>> consumersByKey = new HashMap<>();
+
+    private PlanResponse plan;
+    private PlanTreeNode root;
+    @Nullable private PlanTreeNode node;
+    @Nullable private PlanNodeSelection selection;
+    private boolean selectedWasStep, compact, variants, recipePage, tipsExpanded = true, scrollToConditionsPending, keyboardFocus, recipeVisible;
+    private Bounds bounds;
+    private Mode mode = Mode.SUMMARY;
+    @Nullable private Rect qtyControlArea, repeatInputArea, qtyPopoverAnchor, sourcesPopoverAnchor, machinesPopoverAnchor, variantSearchBounds;
+    private List<ConditionRow> conditionRows = List.of();
+    private List<PlanTreeNode> stepNodes = List.of();
+    private List<VariantRow> variantRows = List.of();
+    private List<Component> previewFailure = List.of(), unitemizedShortages = List.of();
+    private boolean hasBookmarkableShortage;
+    private int shortageItemCount;
+    @Nullable private Supplier<OrderControls> orderControlsSupplier;
+    @Nullable private Consumer<PlanTreeNode> onFocusTreeNode;
+
+    public PlanDetailsPanel(Font font, RecipeCandidatePanel recipes, @Nullable RecipePreviewRenderer recipePreview,
+                            Function<PlanTreeNode, PlanTreeNode> candidateContext, BiConsumer<PlanTreeNode, ItemStack> onMaterial,
+                            Consumer<PlanTreeNode> onLocateInTree, BiConsumer<ItemStack, Long> onBookmark,
+                            Runnable bookmarkAll, BooleanSupplier waiting, Runnable recheck,
+                            Consumer<ResourceLocation> openRecipe, MachineControl machines) {
+        this.font = font; this.chrome = new PlanWorkspaceChrome(font); this.recipes = recipes;
+        this.recipePreview = recipePreview; this.candidateContext = candidateContext; this.onMaterial = onMaterial;
+        this.onLocateInTree = onLocateInTree; this.onBookmark = onBookmark; this.bookmarkAll = bookmarkAll;
+        this.waiting = waiting; this.recheck = recheck; this.openRecipe = openRecipe;
+        search = new PlanFlatEditBox(font, 0, 0, 100, 14, text("search"));
+        search.setHint(text("search")); search.setMaxLength(100); search.setBordered(false);
+        search.setResponder(v -> variantScroll.reset());
+        search.visible = search.active = false;
+    }
+
+    public void setOrderControlsSupplier(@Nullable Supplier<OrderControls> s) { this.orderControlsSupplier = s; }
+    public void setFocusTreeNode(@Nullable Consumer<PlanTreeNode> fn) { this.onFocusTreeNode = fn; }
+
+    /** Retained static signature verified directly by PlanOutcomeAndDiagnosticTest. */
+    static Component shortageTitle(PlanOutcome outcome, boolean unitemized, int count, boolean compact) {
+        if (outcome.incomplete()) return count > 0 ? text("draft_gaps", count) : text("no_draft_gaps");
+        if (unitemized) return text("shortage_detected");
+        return compact ? text("shortages", count) : Component.translatable("rsi.plan.workspace.shortage_status", count);
+    }
+
+    Component shortageTitle(boolean compact) { return shortageTitle(plan.outcome(), !unitemizedShortages.isEmpty(), shortageCount(), compact); }
+    public int shortageCount() { return shortageItemCount; }
+    public int conditionCount() { return conditionRows.size() + unitemizedShortages.size(); }
+    public int errorConditionCount() {
+        int c = unitemizedShortages.size();
+        for (ConditionRow r : conditionRows) if (r.severity() == Severity.ERROR) c++;
+        return c;
+    }
+    public int warningConditionCount() {
+        int c = 0; for (ConditionRow r : conditionRows) if (r.severity() == Severity.WARNING) c++; return c;
+    }
+    public int actionableConditionCount() { return errorConditionCount() + warningConditionCount(); }
+    public boolean hasErrorCondition() { return errorConditionCount() > 0; }
+    public boolean hasWarningCondition() { return warningConditionCount() > 0; }
+    public void layout(Rect rect) { layout(rect, rect.width() < 215); }
+    public void layout(Rect rect, boolean compact) { this.bounds = new Bounds(rect.x(), rect.y(), rect.width(), rect.height()); this.compact = compact; }
+    public EditBox searchBox() { return search; }
+    public boolean isOpen() { return bounds != null; }
+    public boolean isShowingDetail() { return mode == Mode.DETAIL && node != null; }
+    @Nullable public PlanTreeNode selectedNode() { return mode == Mode.DETAIL ? node : null; }
+    public boolean contains(double x, double y) { return bounds != null && bounds.contains(x, y); }
+    @Nullable public Rect qtyControlArea() { return qtyControlArea; }
+    @Nullable public Rect repeatInputArea() { return repeatInputArea; }
+    @Nullable public Rect qtyPopoverAnchor() { return qtyPopoverAnchor; }
+    @Nullable public Rect sourcesPopoverAnchor() { return sourcesPopoverAnchor; }
+    @Nullable public Rect machinesPopoverAnchor() { return machinesPopoverAnchor; }
+
+    public void showSummary() {
+        mode = Mode.SUMMARY; variants = false; recipePage = false; mainScroll.reset();
+        recipes.clearSearch(); resetSearch();
+    }
+
+    public void showOrderConfigAndExpandTips() {
+        showSummary(); tipsExpanded = true; scrollToConditionsPending = true;
+    }
+
+    public void open(@Nullable PlanTreeNode selected) {
+        if (selected == null) { showSummary(); return; }
+        selectNode(selected); resetSearch(); bindRecipes();
+    }
+
+    public void openRecipesFor(@Nullable PlanTreeNode selected) {
+        open(selected);
+        if (node != null && !node.containsCycle()) { recipePage = true; bindRecipes(); }
+    }
+
+    public void locate(PlanTreeNode selected) {
+        if (selected == null || (node == selected && mode == Mode.DETAIL)) return;
+        selectNode(selected); bindRecipes();
+    }
+
+    private void selectNode(PlanTreeNode selected) {
+        node = selected;
+        selection = PlanNodeSelection.capture(root, selected);
+        selectedWasStep = selected.step != null && !selected.referenceOnly;
+        mode = Mode.DETAIL; variants = false; recipePage = false; mainScroll.reset();
+    }
+
+    public void update(PlanResponse plan, PlanResponse preview, PlanTreeNode root, List<Component> warnings) {
+        this.plan = plan; this.root = root; previewFailure = List.of();
+        unitemizedShortages = MissingMaterialBookmarkList.unitemizedShortages(preview);
+        if (selection != null) {
+            node = selection.resolve(root, selectedWasStep);
+            selection = PlanNodeSelection.capture(root, node);
+        } else node = root;
+        selectedWasStep = node != null && node.step != null && !node.referenceOnly;
+        rebuildIndexes(warnings);
+        if (mode == Mode.DETAIL && node != null) bindRecipes();
+    }
+
+    public void updateInventory(PlanResponse plan) { this.plan = plan; rebuildBlockers(); }
+
+    public void showPreviewFailure(List<Component> messages) {
+        List<Component> filtered = filterPreviewFailures(messages);
+        previewFailure = filtered.isEmpty() ? List.of(text("switch_failed")) : filtered;
+        List<ConditionRow> updated = new ArrayList<>(conditionRows);
+        Set<String> existing = new HashSet<>();
+        for (ConditionRow row : updated) existing.add(row.detail());
+        for (Component msg : previewFailure) {
+            String detail = cleanMessage(msg);
+            if (!detail.isEmpty() && existing.add(detail)) {
+                updated.add(0, new ConditionRow(text("switch_failed_title").getString(), detail, Severity.ERROR, Color.ERROR, node));
+            }
+        }
+        conditionRows = List.copyOf(updated);
+    }
+
+    private static List<Component> filterPreviewFailures(List<Component> messages) {
+        if (messages == null || messages.isEmpty()) return List.of();
+        boolean hasSpec = messages.stream().anyMatch(PlanDetailsPanel::isSpecificCycleWarning);
+        List<Component> out = new ArrayList<>(messages.size());
+        Set<String> seen = new HashSet<>();
+        for (Component m : messages) {
+            if (hasSpec && isGenericCycleWarning(m)) continue;
+            String cleaned = cleanMessage(m);
+            if (!cleaned.isEmpty() && seen.add(cleaned)) out.add(m);
+        }
+        return List.copyOf(out);
+    }
+
+    public void expectMaterial(ItemStack material) {
+        if (!material.isEmpty() && selection != null) selection = selection.withMaterial(IngredientKey.of(material));
+        variants = false; resetSearch();
+    }
+
+    public void releaseFocus() { keyboardFocus = false; search.setFocus(false); recipes.searchBox().setFocus(false); }
+    public void tick() { if (search.visible) search.tick(); if (recipeVisible) recipes.tick(); }
+
+    private void bindRecipes() {
+        if (node == null) return;
+        List<VariantRow> list = new ArrayList<>();
+        list.add(new VariantRow(ItemStack.EMPTY, text("auto_material").getString(), text("material_scope").getString(), Color.MUTED));
+        for (ItemStack opt : node.materialOptions) {
+            list.add(new VariantRow(opt, opt.getHoverName().getString(), net.minecraft.core.Registry.ITEM.getKey(opt.getItem()).toString(),
+                    ItemStack.isSameItemSameTags(opt, node.displayStack) ? Color.ACCENT : Color.TEXT));
+        }
+        variantRows = List.copyOf(list);
+        PlanTreeNode ctx = candidateContext.apply(node);
+        Set<String> machines = plan.boundMachineTypes() == null ? Set.of() : plan.boundMachineTypes();
+        if (recipePage) recipes.open(ctx == null ? node : ctx, machines);
+        else recipes.bind(ctx == null ? node : ctx, machines);
+    }
+
+    private void rebuildIndexes(List<Component> warnings) {
+        rebuildBlockers();
+        List<PlanTreeNode> allNodes = new ArrayList<>(), steps = new ArrayList<>();
+        consumersByKey.clear();
+        collectTree(root, null, allNodes);
+
+        List<ConditionRow> conds = new ArrayList<>();
+        Set<String> attached = new HashSet<>(), seen = new HashSet<>(), diagErrors = new HashSet<>();
+        boolean hasSpecCycle = false;
+        for (Component s : unitemizedShortages) { String v = cleanMessage(s); if (!v.isEmpty()) attached.add(v); }
+        if (plan != null && plan.diagnostics() != null) {
+            for (IntegrationDiagnostic d : plan.diagnostics()) {
+                if (d.severity() == IntegrationDiagnostic.Severity.ERROR) {
+                    String v = cleanMessage(d.clientMessage()); if (!v.isEmpty()) diagErrors.add(v);
+                }
+            }
+        }
+        Set<ResourceLocation> stepRecipeIds = new HashSet<>();
+        for (PlanTreeNode cur : allNodes) {
+            String name = cur.displayStack.getHoverName().getString();
+            if (cur.step != null) { stepRecipeIds.add(cur.step.recipeId()); if (!cur.referenceOnly) steps.add(cur); }
+            String nk = cur.step == null ? cur.key.toString() : cur.step.recipeId().toString();
+            for (Component w : cur.warnings) {
+                if (isSpecificCycleWarning(w)) hasSpecCycle = true;
+                String v = cleanMessage(w);
+                if (v.isEmpty()) continue;
+                attached.add(v);
+                if (seen.add(nk + "|" + v)) {
+                    Severity sev = classifySeverity(w, cur.prerequisiteBlocked, diagErrors);
+                    conds.add(new ConditionRow(name, v, sev, colorFor(sev), cur));
+                }
+            }
+            if (cur.prerequisiteBlocked && cur.warnings.isEmpty()) {
+                String v = text("blocked_reason_generic").getString();
+                if (seen.add(nk + "|" + v)) conds.add(new ConditionRow(name, v, Severity.ERROR, Color.ERROR, cur));
+            }
+            for (Component h : cur.hints) { String v = cleanMessage(h); if (!v.isEmpty()) attached.add(v); }
+            if (cur.parallelPlan != null && ("rsi.plan.parallel.limit.fuel".equals(cur.parallelPlan.limitedBy())
+                    || "rsi.plan.parallel.limit.infer".equals(cur.parallelPlan.limitedBy()))) {
+                String v = PlanRenderEngine.formatParallelLimit(cur.parallelPlan.limitedBy());
+                if (!v.isEmpty() && seen.add(nk + "|" + v)) {
+                    attached.add(v); conds.add(new ConditionRow(name, v, Severity.WARNING, Color.WARNING, cur));
+                }
+            }
+        }
+        for (Component w : warnings) if (isSpecificCycleWarning(w)) hasSpecCycle = true;
+        for (Component w : warnings) {
+            if (isRedundantGlobalWarning(w) || (hasSpecCycle && isGenericCycleWarning(w))) continue;
+            String v = cleanMessage(w);
+            if (v.isEmpty() || !attached.add(v)) continue;
+            Severity sev = classifySeverity(w, false, diagErrors);
+            PlanTreeNode target = isAnyCycleWarning(w) ? findCycleTarget(allNodes) : null;
+            conds.add(new ConditionRow(target != null ? target.displayStack.getHoverName().getString() : severityTitle(sev),
+                    v, sev, colorFor(sev), target));
+        }
+        plan.stepIssues().forEach((recipe, issue) -> {
+            if (stepRecipeIds.contains(recipe)) return;
+            String title = resolveStepIssueTitle(recipe);
+            for (Component w : issue.warnings()) {
+                String v = cleanMessage(w);
+                if (v.isEmpty() || !seen.add(recipe + "|" + v)) continue;
+                Severity sev = classifySeverity(w, issue.blocked(), diagErrors);
+                conds.add(new ConditionRow(title, v, sev, colorFor(sev), isAnyCycleWarning(w) ? findCycleTarget(allNodes) : null));
+            }
+            if (issue.blocked() && issue.warnings().isEmpty()) {
+                String v = text("blocked_reason_generic").getString();
+                if (seen.add(recipe + "|" + v)) conds.add(new ConditionRow(title, v, Severity.ERROR, Color.ERROR, null));
+            }
+        });
+        conds.sort(Comparator.comparingInt(r -> r.severity().ordinal()));
+        stepNodes = List.copyOf(steps);
+        conditionRows = List.copyOf(conds);
+    }
+
+    private static boolean isSpecificCycleWarning(Component msg) {
+        return msg.getContents() instanceof TranslatableContents tc
+                && ("rsi.plan.failure.cyclic_dependency_chain".equals(tc.getKey()) || "rsi.plan.failure.cyclic_dependency_item".equals(tc.getKey()));
+    }
+    private static boolean isGenericCycleWarning(Component msg) {
+        return msg.getContents() instanceof TranslatableContents tc && "rsi.plan.failure.cyclic_dependency".equals(tc.getKey());
+    }
+    private static boolean isAnyCycleWarning(Component msg) { return isSpecificCycleWarning(msg) || isGenericCycleWarning(msg); }
+
+    @Nullable private PlanTreeNode findCycleTarget(List<PlanTreeNode> all) {
+        for (PlanTreeNode n : all) if (n.cycle) return n;
+        PlanTreeNode deepest = null;
+        for (PlanTreeNode n : all) {
+            if (n.depth > 0 && (n.unresolved > 0 || n.missingCount > 0) && (deepest == null || n.depth > deepest.depth)) deepest = n;
+        }
+        return deepest != null ? deepest : root;
+    }
+
+    private boolean isRedundantGlobalWarning(Component w) {
+        if (!(w.getContents() instanceof TranslatableContents tc)) return false;
+        String k = tc.getKey();
+        return ("rsi.plan.failure.missing_materials".equals(k) && shortageItemCount > 0)
+                || "rsi.plan.machine_single_variant".equals(k) || k.startsWith("rsi.embers_machine.hint.");
+    }
+
+    private static Severity classifySeverity(Component msg, boolean blocked, Set<String> diagErrors) {
+        String raw = msg.getString();
+        TextColor col = msg.getStyle().getColor();
+        if (raw.startsWith("§c") || matchesColor(col, ChatFormatting.RED)) return Severity.ERROR;
+        if (raw.startsWith("§7") || raw.startsWith("§a") || matchesColor(col, ChatFormatting.GRAY) || matchesColor(col, ChatFormatting.GREEN)) return Severity.INFO;
+        if (raw.startsWith("§e") || raw.startsWith("§6") || matchesColor(col, ChatFormatting.YELLOW) || matchesColor(col, ChatFormatting.GOLD)) return Severity.WARNING;
+        if (msg.getContents() instanceof TranslatableContents tc) {
+            String k = tc.getKey();
+            if (k.startsWith("rsi.plan.failure.") || k.startsWith("rsi.generic.error.") || k.contains(".error.")
+                    || k.startsWith("rsi.fa.warn.insufficient_") || ERROR_KEYS.contains(k)) return Severity.ERROR;
+            if (k.startsWith("rsi.embers_machine.hint.") || k.startsWith("rsi.embers.info.")
+                    || k.startsWith("rsi.plan.details.parallel") || INFO_KEYS.contains(k)) return Severity.INFO;
+        }
+        return diagErrors.contains(cleanMessage(msg)) || blocked ? Severity.ERROR : Severity.WARNING;
+    }
+
+    private static boolean matchesColor(@Nullable TextColor tc, ChatFormatting fmt) {
+        return tc != null && fmt.getColor() != null && tc.getValue() == fmt.getColor();
+    }
+
+    private static Color colorFor(Severity s) { return s == Severity.ERROR ? Color.ERROR : s == Severity.WARNING ? Color.WARNING : Color.ACCENT; }
+    private static String severityTitle(Severity s) {
+        return text(s == Severity.ERROR ? "condition_error_title" : s == Severity.WARNING ? "condition_warning_title" : "condition_info_title").getString();
+    }
+
+    private static String cleanMessage(Component msg) {
+        String s = ChatFormatting.stripFormatting(msg.getString());
+        if (s == null) return "";
+        String t = s.trim();
+        while (t.startsWith("⚠") || t.startsWith("✔")) t = t.substring(1).trim();
+        return t;
+    }
+
+    private String resolveStepIssueTitle(ResourceLocation recipeId) {
+        if (plan != null && plan.steps() != null) {
+            for (PlanStep s : plan.steps()) if (recipeId.equals(s.recipeId()) && !s.output().isEmpty()) return s.output().getHoverName().getString();
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level != null) {
+            var opt = mc.level.getRecipeManager().byKey(recipeId);
+            if (opt.isPresent()) {
+                ItemStack out = opt.get().getResultItem();
+                if (!out.isEmpty()) return out.getHoverName().getString();
+            }
+        }
+        return recipeId.getPath();
+    }
+
+    private void collectTree(PlanTreeNode cur, @Nullable PlanTreeNode parent, List<PlanTreeNode> out) {
+        out.add(cur);
+        if (parent != null && parent.step != null && cur.step == null) {
+            List<ConsumerEntry> list = consumersByKey.computeIfAbsent(cur.key, k -> new ArrayList<>());
+            boolean merged = false;
+            for (int i = 0; i < list.size(); i++) {
+                ConsumerEntry e = list.get(i);
+                if (e.stepNode() == parent) {
+                    list.set(i, new ConsumerEntry(parent, e.amountUsed() + cur.amount, e.machineLabel(), e.hasAlt()));
+                    merged = true; break;
+                }
+            }
+            if (!merged) list.add(new ConsumerEntry(parent, cur.amount, resolveWorkstationName(parent.step), parent.hasAlternatives()));
+        }
+        for (PlanTreeNode child : cur.children) collectTree(child, cur, out);
+    }
+
+    private void rebuildBlockers() {
+        if (plan.outcome().incomplete()) {
+            hasBookmarkableShortage = false;
+            shortageItemCount = PlanMaterialBill.draftGaps(plan).size();
+        } else {
+            var entries = MissingMaterialBookmarkList.textEntries(plan);
+            hasBookmarkableShortage = entries.stream().anyMatch(MissingMaterialBookmarkList.TextEntry::bookmarkable);
+            shortageItemCount = entries.size() + unitemizedShortages.size();
+        }
+    }
+
+    public void render(PoseStack g, int mx, int my) {
+        if (bounds == null) return;
+        hitLayer.clear();
+        recipeVisible = false;
+        qtyControlArea = repeatInputArea = qtyPopoverAnchor = sourcesPopoverAnchor = machinesPopoverAnchor = variantSearchBounds = null;
+        search.visible = search.active = false;
+        recipes.searchBox().visible = recipes.searchBox().active = false;
+
+        OrderControls ctrl = orderControlsSupplier == null ? null : orderControlsSupplier.get();
+        if (ctrl != null && ctrl.repeatCountBox() != null) ctrl.repeatCountBox().visible = false;
+
+        int x = bounds.x(), y = bounds.y(), w = bounds.width(), h = bounds.height();
+        if (mode == Mode.DETAIL && node != null && (variants || recipePage)) renderDetailSubpage(g, x, y, w, h, mx, my);
+        else if (mode == Mode.DETAIL && node != null) renderNodeDetail(g, x, y, w, h, mx, my);
+        else renderOrderConfig(g, x, y, w, h, mx, my, ctrl);
+    }
+
+    public void renderTooltip(PoseStack g, int mx, int my) {
+        if (bounds == null || !bounds.contains(mx, my)) return;
+        if (recipeVisible && recipes.contains(mx, my)) { recipes.renderEmbeddedTooltip(g, mx, my); return; }
+        hitLayer.renderTooltip(g, font, mx, my);
+    }
+
+    // ── State A: Order Configuration (Summary) ──────────────────
+
+    private void renderOrderConfig(PoseStack g, int x, int y, int w, int h, int mx, int my, @Nullable OrderControls ctrl) {
+        int pad = compact ? 6 : 8, innerX = x + pad, innerW = Math.max(1, w - pad * 2);
+        int clipTop = y + 2, clipBottom = y + h - 2, vpH = Math.max(1, clipBottom - clipTop);
+
+        com.huanghuang.rsintegration.port.Draw.enableScissor(g, x + 1, clipTop, x + w - 1, clipBottom);
+        int curY = y + pad - mainScroll.offset(), startY = curY, condOffsetY = -1;
+        try {
+            if (ctrl != null && ctrl.showQuantity()) curY = renderQuantitySection(g, ctrl, innerX, curY, innerW, clipTop, clipBottom, mx, my);
+            if (ctrl != null && (ctrl.showModeAndDest() || ctrl.showSourcesAndMachines())) {
+                curY = renderConfigRows(g, ctrl, innerX, curY, innerW, clipTop, clipBottom, mx, my);
+            }
+            curY = renderLeftoversSection(g, innerX, curY, innerW, clipTop, clipBottom);
+            com.huanghuang.rsintegration.port.Draw.fill(g, innerX, curY, innerX + innerW, curY + 1, Color.BORDER.value());
+            curY += 5;
+            condOffsetY = curY - startY;
+            curY = renderConditionsSection(g, innerX, curY, innerW, clipTop, clipBottom, mx, my);
+        } finally { com.huanghuang.rsintegration.port.Draw.disableScissor(g); }
+
+        mainScroll.setExtent(curY - startY + pad, vpH);
+        if (scrollToConditionsPending) {
+            scrollToConditionsPending = false;
+            if (condOffsetY > 0) mainScroll.setOffset(condOffsetY - 8);
+        }
+        UiDraw.scrollbar(g, mainScroll, x + w - 4, clipTop + 2, vpH - 4, 2, 10, Color.SURFACE.value(), Color.ACCENT.value());
+    }
+
+    private int renderQuantitySection(PoseStack g, OrderControls ctrl, int ix, int cy, int iw, int ct, int cb, int mx, int my) {
+        int qtyTop = cy;
+        String maxStr = Component.translatable("rsi.plan.workspace.current_craftable", PlanRenderEngine.formatCompact(ctrl.maxCraftable())).getString();
+        int maxW = Math.min(iw / 2 + 12, font.width(maxStr) + 2);
+        chrome.label(g, Component.translatable("rsi.plan.workspace.quantity").getString(), ix, cy, Math.max(10, iw - maxW - 4), Color.TEXT);
+        chrome.label(g, maxStr, ix + iw - maxW, cy, maxW, ctrl.maxCraftable() > 0 ? Color.READY : Color.MUTED);
+        cy += 12;
+
+        int rowH = 20, stepW = 20, moreW = 16, inputW = Math.max(32, iw - stepW * 2 - moreW - 6), qx = ix;
+        qtyPopoverAnchor = new Rect(ix, cy, iw, rowH);
+        drawBtn(g, "−", qx, cy, stepW, rowH, false, ctrl.currentRepeat() > 1, mx, my, ctrl.decQty(), null, ct, cb);
+        hitLayer.addClippedTip(qx, cy, stepW, rowH, ct, cb, PlanTooltips.action("rsi.plan.tooltip.qty_dec_title",
+                ctrl.currentRepeat() > 1 ? "rsi.plan.tooltip.qty_dec_body" : "rsi.plan.tooltip.qty_dec_min"));
+        qx += stepW + 2;
+
+        PlanUiDraw.well(g, qx, cy, inputW, rowH);
+        boolean inVis = cy + rowH > ct && cy < cb;
+        if (inVis) {
+            repeatInputArea = new Rect(qx, Math.max(cy, ct), inputW, Math.min(cy + rowH, cb) - Math.max(cy, ct));
+            hitLayer.addClippedAction(qx, cy, inputW, rowH, ct, cb, ctrl.focusRepeatBox(), null);
+        }
+        EditBox box = ctrl.repeatCountBox();
+        if (box != null && inVis) {
+            box.visible = true;
+            int avail = Math.max(10, inputW - 8);
+            if (box.isFocused()) { box.setX(qx + 4); box.setWidth(avail); }
+            else { int tw = Math.min(avail, Math.max(1, font.width(box.getValue()))); box.setX(qx + (inputW - tw) / 2); box.setWidth(Math.min(avail, tw + 2)); }
+            box.setY(PlanUiDraw.textCenterY(font, cy, rowH));
+            box.setTextColor((box.isFocused() ? Color.TEXT : Color.ACCENT).value());
+            box.render(g, mx, my, 0f);
+        }
+        qx += inputW + 2;
+
+        drawBtn(g, "+", qx, cy, stepW, rowH, false, true, mx, my, ctrl.incQty(), null, ct, cb);
+        hitLayer.addClippedTip(qx, cy, stepW, rowH, ct, cb, PlanTooltips.action("rsi.plan.tooltip.qty_inc_title", "rsi.plan.tooltip.qty_inc_body"));
+        qx += stepW + 2;
+
+        drawBtn(g, "▾", qx, cy, moreW, rowH, ctrl.qtyPopoverOpen(), true, mx, my, ctrl.openQtyPopover(), null, ct, cb);
+        hitLayer.addClippedTip(qx, cy, moreW, rowH, ct, cb, PlanTooltips.action("rsi.plan.tooltip.qty_more_title", "rsi.plan.tooltip.qty_more"));
+        cy += rowH + 4;
+
+        int qh = 16, gap = 3, qw = (iw - gap * 3) / 4, bx = ix;
+        drawBtn(g, "×1", bx, cy, qw, qh, ctrl.currentRepeat() == 1, true, mx, my, () -> ctrl.applyOffset().accept(0), null, ct, cb);
+        hitLayer.addClippedTip(bx, cy, qw, qh, ct, cb, PlanTooltips.action("rsi.plan.tooltip.qty_one_title", "rsi.plan.tooltip.qty_one_body"));
+        bx += qw + gap;
+        drawBtn(g, "+10", bx, cy, qw, qh, false, true, mx, my, () -> ctrl.applyOffset().accept(10), null, ct, cb);
+        hitLayer.addClippedTip(bx, cy, qw, qh, ct, cb, PlanTooltips.action("rsi.plan.tooltip.qty_plus10_title", "rsi.plan.tooltip.qty_plus10_body"));
+        bx += qw + gap;
+        drawBtn(g, "+64", bx, cy, qw, qh, false, true, mx, my, () -> ctrl.applyOffset().accept(64), null, ct, cb);
+        hitLayer.addClippedTip(bx, cy, qw, qh, ct, cb, PlanTooltips.action("rsi.plan.tooltip.qty_plus64_title", "rsi.plan.tooltip.qty_plus64_body"));
+        bx += qw + gap;
+        int lastW = ix + iw - bx;
+        drawBtn(g, "MAX", bx, cy, lastW, qh, false, ctrl.maxCraftable() > 0, mx, my, ctrl.applyMax(), null, ct, cb);
+        hitLayer.addClippedTip(bx, cy, lastW, qh, ct, cb, ctrl.maxCraftable() > 0
+                ? PlanTooltips.of(PlanTooltips.title("rsi.plan.tooltip.qty_max_title"), PlanTooltips.body("rsi.plan.tooltip.qty_max", PlanRenderEngine.formatCompact(ctrl.maxCraftable())))
+                : PlanTooltips.of(PlanTooltips.title(ChatFormatting.GOLD, "rsi.plan.tooltip.qty_max_empty_title"), PlanTooltips.body("rsi.plan.tooltip.qty_max_empty")));
+        cy += qh + 3;
+
+        chrome.label(g, Component.translatable("rsi.plan.workspace.qty_tooltip").getString(), ix, cy, iw, Color.MUTED);
+        cy += font.lineHeight + 5;
+        if (cy > ct && qtyTop < cb) qtyControlArea = new Rect(ix, Math.max(qtyTop, ct), iw, Math.min(cy - 4, cb) - Math.max(qtyTop, ct));
+        com.huanghuang.rsintegration.port.Draw.fill(g, ix, cy - 2, ix + iw, cy - 1, Color.BORDER.value());
+        return cy + 5;
+    }
+
+    private int renderConfigRows(PoseStack g, OrderControls ctrl, int ix, int cy, int iw, int ct, int cb, int mx, int my) {
+        int rowH = 18, lblW = Math.min(54, iw * 38 / 100), cx = ix + lblW + 4, cw = Math.max(60, ix + iw - cx);
+        if (ctrl.showModeAndDest()) {
+            chrome.label(g, Component.translatable("rsi.plan.workspace.mode_label").getString(), ix, PlanUiDraw.textCenterY(font, cy, rowH), lblW, Color.MUTED);
+            drawConfigBtn(g, ctrl.modeLabel(), cx, cy, cw, rowH, ctrl.prepareMode(), true, ctrl.prepareMode() ? Color.WARNING : Color.TEXT, mx, my, ctrl.toggleMode(), null, ct, cb);
+            hitLayer.addClippedTip(ix, cy, iw, rowH, ct, cb, PlanTooltips.of(
+                    PlanTooltips.keyValueTitle(ctrl.prepareMode() ? ChatFormatting.GOLD : ChatFormatting.AQUA, "rsi.plan.workspace.mode_label", ctrl.modeLabel()),
+                    PlanTooltips.body(ctrl.prepareMode() ? "rsi.plan.mode.prepare.tooltip" : "rsi.plan.mode.strict.tooltip"),
+                    PlanTooltips.hint(ctrl.prepareMode() ? "rsi.plan.mode.switch_to_strict" : "rsi.plan.mode.switch_to_prepare")));
+            cy += rowH + 4;
+
+            chrome.label(g, Component.translatable("rsi.plan.workspace.destination_label").getString(), ix, PlanUiDraw.textCenterY(font, cy, rowH), lblW, Color.MUTED);
+            drawConfigBtn(g, ctrl.destLabel(), cx, cy, cw, rowH, false, !ctrl.prepareMode(), ctrl.prepareMode() ? Color.DISABLED : Color.ACCENT, mx, my, ctrl.toggleDest(), ctrl.cycleStorage(), ct, cb);
+            hitLayer.addClippedTip(ix, cy, iw, rowH, ct, cb, ctrl.prepareMode()
+                    ? PlanTooltips.of(PlanTooltips.keyValueTitle(ChatFormatting.GOLD, "rsi.plan.workspace.destination_label", ctrl.destLabel()), PlanTooltips.body("rsi.plan.output.prepare_locked"))
+                    : PlanTooltips.of(PlanTooltips.keyValueTitle(ChatFormatting.AQUA, "rsi.plan.workspace.destination_label", ctrl.destLabel()),
+                            PlanTooltips.body(ctrl.destToPlayer() ? "rsi.plan.tooltip.output_player_desc" : "rsi.plan.tooltip.output_storage_desc"),
+                            PlanTooltips.hint(ctrl.canCycleStorage() ? "rsi.plan.output.tooltip" : "rsi.plan.output.tooltip_single")));
+            cy += rowH + 4;
+        }
+        if (ctrl.showSourcesAndMachines()) {
+            chrome.label(g, Component.translatable("rsi.plan.sources.label").getString(), ix, PlanUiDraw.textCenterY(font, cy, rowH), lblW, Color.MUTED);
+            sourcesPopoverAnchor = new Rect(cx, cy, cw, rowH);
+            drawBtn(g, ctrl.sourcesSummary() + " ▾", cx, cy, cw, rowH, ctrl.sourcesOpen(), true, mx, my, ctrl.toggleSources(), null, ct, cb);
+            hitLayer.addClippedTip(ix, cy, iw, rowH, ct, cb, PlanTooltips.of(
+                    PlanTooltips.keyValueTitle(ChatFormatting.AQUA, "rsi.plan.sources.label", ctrl.sourcesSummary()),
+                    PlanTooltips.body("rsi.plan.sources.tooltip"), PlanTooltips.hint("rsi.plan.tooltip.sources_hint")));
+            cy += rowH + 4;
+
+            chrome.label(g, Component.translatable("rsi.plan.workspace.machines").getString(), ix, PlanUiDraw.textCenterY(font, cy, rowH), lblW, Color.MUTED);
+            machinesPopoverAnchor = new Rect(cx, cy, cw, rowH);
+            List<Component> mTip = ctrl.totalMachines() > 0
+                    ? PlanTooltips.of(PlanTooltips.title("rsi.plan.tooltip.machines_pool", ctrl.readyMachines(), ctrl.totalMachines()),
+                            PlanTooltips.body("rsi.plan.tooltip.machines_pool_desc"), PlanTooltips.hint("rsi.plan.tooltip.machines_pool_hint"))
+                    : PlanTooltips.action("rsi.plan.workspace.machines", "rsi.plan.tooltip.machines_none");
+            if (ctrl.canOpenMachineGui()) {
+                String ol = Component.translatable("rsi.plan.workspace.open_short").getString();
+                int ow = Math.max(26, font.width(ol) + 8), mw = Math.max(36, cw - ow - 3);
+                drawBtn(g, ctrl.machineSummary() + " ▾", cx, cy, mw, rowH, ctrl.machinesOpen(), true, mx, my, ctrl.toggleMachines(), null, ct, cb);
+                hitLayer.addClippedTip(ix, cy, cx + mw - ix, rowH, ct, cb, mTip);
+                drawBtn(g, ol, cx + mw + 3, cy, ow, rowH, false, true, mx, my, ctrl.openMachineGui(), null, ct, cb);
+                hitLayer.addClippedTip(cx + mw + 3, cy, ow, rowH, ct, cb, PlanTooltips.action("rsi.plan.tooltip.open_machine_title", "rsi.plan.tooltip.open_machine_body"));
+            } else {
+                drawBtn(g, ctrl.machineSummary() + " ▾", cx, cy, cw, rowH, ctrl.machinesOpen(), true, mx, my, ctrl.toggleMachines(), null, ct, cb);
+                hitLayer.addClippedTip(ix, cy, iw, rowH, ct, cb, mTip);
+            }
+            cy += rowH + 6;
+        }
+        com.huanghuang.rsintegration.port.Draw.fill(g, ix, cy - 2, ix + iw, cy - 1, Color.BORDER.value());
+        return cy + 5;
+    }
+
+    private int renderLeftoversSection(PoseStack g, int ix, int cy, int iw, int ct, int cb) {
+        chrome.label(g, Component.translatable("rsi.plan.workspace.leftovers").getString(), ix, cy, iw - 44, Color.TEXT);
+        String ar = Component.translatable("rsi.plan.workspace.auto_return").getString();
+        chrome.label(g, ar, ix + iw - font.width(ar), cy, font.width(ar) + 2, Color.MUTED);
+        cy += 12;
+        var leftovers = plan.leftovers().entrySet().stream().toList();
+        if (leftovers.isEmpty()) {
+            PlanUiDraw.well(g, ix, cy, iw, 20);
+            chrome.label(g, Component.translatable("rsi.plan.workspace.no_leftovers").getString(), ix + 6, PlanUiDraw.textCenterY(font, cy, 20), iw - 12, Color.MUTED);
+            return cy + 26;
+        }
+        int step = 24, cols = Math.max(1, (iw - 8) / step), rows = (leftovers.size() + cols - 1) / cols, trayH = rows * step + 6;
+        PlanUiDraw.well(g, ix, cy, iw, trayH);
+        for (int i = 0; i < leftovers.size(); i++) {
+            var e = leftovers.get(i);
+            int sx = ix + 4 + (i % cols) * step, sy = cy + 4 + (i / cols) * step;
+            PlanUiDraw.slot(g, sx, sy, 22, 22);
+            ItemStack st = e.getKey().stack(1);
+            FluidTokenRenderer.render(g, st, sx + 3, sy + 3);
+            drawSlotOverlay(g, "×" + PlanRenderEngine.formatCompact(e.getValue()), sx + 21, sy + 13);
+            hitLayer.addClippedTip(sx, sy, 22, 22, ct, cb, List.of(st.getHoverName(),
+                    Component.translatable("rsi.plan.details.leftover", plainQty(st, e.getValue())).withStyle(ChatFormatting.AQUA),
+                    Component.translatable("rsi.plan.tooltip.leftover_return").withStyle(ChatFormatting.GRAY)));
+        }
+        return cy + trayH + 6;
+    }
+
+    private int renderConditionsSection(PoseStack g, int ix, int cy, int iw, int ct, int cb, int mx, int my) {
+        int barH = 16, total = conditionCount();
+        Color col = hasErrorCondition() ? Color.ERROR : hasWarningCondition() ? Color.WARNING : total > 0 ? Color.ACCENT : Color.MUTED;
+        int rw = Math.max(30, font.width(text("recheck_short").getString()) + 10), bmW = hasBookmarkableShortage ? 24 : 0;
+        int rightW = rw + (bmW > 0 ? bmW + 3 : 0), linkW = Math.max(20, iw - rightW - 4);
+        drawConditionsLink(g, ix, cy, linkW, barH, total, col, mx, my, () -> tipsExpanded = !tipsExpanded, ct, cb);
+        hitLayer.addClippedTip(ix, cy, linkW, barH, ct, cb, PlanTooltips.action("rsi.plan.tooltip.pill_tips_title", "rsi.plan.tooltip.conditions_desc",
+                tipsExpanded ? "rsi.plan.tooltip.conditions_collapse" : "rsi.plan.tooltip.conditions_toggle"));
+        if (bmW > 0) {
+            drawBtn(g, "★", ix + iw - rightW, cy, bmW, barH, false, true, mx, my, bookmarkAll, null, ct, cb);
+            hitLayer.addClippedTip(ix + iw - rightW, cy, bmW, barH, ct, cb,
+                    PlanTooltips.of(PlanTooltips.title(ChatFormatting.GREEN, "rsi.plan.bookmark_all"), PlanTooltips.body("rsi.plan.bookmark_all.tooltip")));
+        }
+        drawBtn(g, text("recheck_short").getString(), ix + iw - rw, cy, rw, barH, false, !waiting.getAsBoolean(), mx, my, recheck, null, ct, cb);
+        hitLayer.addClippedTip(ix + iw - rw, cy, rw, barH, ct, cb, PlanTooltips.action("rsi.plan.tooltip.recheck_title", "rsi.plan.tooltip.recheck"));
+        cy += barH + 5;
+        if (!tipsExpanded) return cy;
+        if (conditionRows.isEmpty() && unitemizedShortages.isEmpty()) {
+            PlanUiDraw.well(g, ix, cy, iw, 20);
+            chrome.label(g, Component.translatable("rsi.plan.workspace.no_conditions").getString(), ix + 6, PlanUiDraw.textCenterY(font, cy, 20), iw - 12, Color.MUTED);
+            return cy + 24;
+        }
+        for (Component s : unitemizedShortages) {
+            cy = drawWrappedCard(g, ix, cy, iw, text("unresolved").getString(), cleanMessage(s), Color.ERROR_SURFACE.value(), Color.ERROR.value(), Color.ERROR, Color.TEXT.value()) + 3;
+        }
+        for (ConditionRow c : conditionRows) {
+            List<String> lines = UiDraw.wrap(font, c.detail(), Math.max(20, iw - 14));
+            int rh = 14 + lines.size() * (font.lineHeight + 1);
+            boolean hov = mx >= ix && mx < ix + iw && my >= Math.max(cy, ct) && my < Math.min(cy + rh, cb);
+            PlanUiDraw.card(g, ix, cy, iw, rh, hov ? Color.HOVER.value() : (c.severity() == Severity.ERROR ? Color.ERROR_SURFACE : Color.SURFACE).value(),
+                    hov ? Color.ACTIVE_BORDER.value() : (c.severity() == Severity.ERROR ? Color.ERROR : Color.BORDER).value(), c.color().value());
+            int titleW = iw - 10;
+            if (c.target() != null) {
+                String jl = Component.translatable("rsi.plan.workspace.inspect_step").getString();
+                int jw = font.width(jl);
+                titleW = Math.max(20, iw - 14 - jw);
+                com.huanghuang.rsintegration.port.Draw.drawString(g, font, jl, ix + iw - 5 - jw, cy + 3, (hov ? Color.ACCENT : Color.MUTED).value(), false);
+            }
+            chrome.label(g, c.title(), ix + 6, cy + 3, titleW, c.color());
+            int ly = cy + 13, dc = (c.severity() == Severity.ERROR ? Color.TEXT : Color.MUTED).value();
+            for (String l : lines) { com.huanghuang.rsintegration.port.Draw.drawString(g, font, l, ix + 6, ly, dc, false); ly += font.lineHeight + 1; }
+            if (c.target() != null) {
+                hitLayer.addClippedAction(ix, cy, iw, rh, ct, cb, () -> { open(c.target()); if (onFocusTreeNode != null) onFocusTreeNode.accept(c.target()); }, null);
+                ChatFormatting tf = c.severity() == Severity.ERROR ? ChatFormatting.RED : c.severity() == Severity.WARNING ? ChatFormatting.GOLD : ChatFormatting.AQUA;
+                hitLayer.addClippedTip(ix, cy, iw, rh, ct, cb, PlanTooltips.of(PlanTooltips.titleText(tf, c.title()),
+                        PlanTooltips.bodyText(c.detail()), PlanTooltips.hint("rsi.plan.tooltip.condition_jump")));
+            }
+            cy += rh + 3;
+        }
+        return cy;
+    }
+
+    // ── State B: Node / Step Detail ─────────────────────────────
+
+    private void renderNodeDetail(PoseStack g, int x, int y, int w, int h, int mx, int my) {
+        int pad = compact ? 6 : 8, ix = x + pad, iw = Math.max(1, w - pad * 2), hy = y + 6, navH = 18;
+        String back = Component.translatable(iw >= 188 ? "rsi.plan.workspace.back_order" : "rsi.plan.workspace.back_summary").getString();
+        int bw = Math.min(Math.max(44, font.width(back) + 10), Math.max(50, iw - 76));
+        drawBtn(g, back, ix, hy, bw, navH, false, true, mx, my, this::showSummary, null, y, y + h);
+        hitLayer.addClippedTip(ix, hy, bw, navH, y, y + h, PlanTooltips.action("rsi.plan.tooltip.back_order_title", "rsi.plan.tooltip.back_order_body", "rsi.plan.tooltip.shortcut_esc"));
+        int nx = ix + bw + 4;
+        drawBtn(g, "‹", nx, hy, 16, navH, false, !stepNodes.isEmpty(), mx, my, () -> navigateStep(-1), null, y, y + h);
+        hitLayer.addClippedTip(nx, hy, 16, navH, y, y + h, PlanTooltips.action("rsi.plan.details.previous_step", "rsi.plan.tooltip.step_nav_body"));
+        drawBtn(g, "›", nx + 18, hy, 16, navH, false, !stepNodes.isEmpty(), mx, my, () -> navigateStep(1), null, y, y + h);
+        hitLayer.addClippedTip(nx + 18, hy, 16, navH, y, y + h, PlanTooltips.action("rsi.plan.details.next_step", "rsi.plan.tooltip.step_nav_body"));
+
+        boolean isCraft = node.step != null && !node.referenceOnly;
+        String roleText = Component.translatable(node.referenceOnly ? "rsi.plan.workspace.role_ref"
+                : isCraft ? (node.prerequisiteBlocked ? "rsi.plan.workspace.tag_unbound" : "rsi.plan.workspace.role_craft")
+                : (node.missingCount > 0 ? "rsi.plan.workspace.role_missing" : "rsi.plan.workspace.role_stock")).getString();
+        Color roleCol = node.referenceOnly ? Color.REFERENCE : (node.prerequisiteBlocked || node.missingCount > 0) ? Color.ERROR : isCraft ? Color.ACCENT : Color.MUTED;
+        int pw = Math.min(Math.max(32, font.width(roleText) + 10), Math.max(32, ix + iw - (nx + 38))), px = ix + iw - pw;
+        PlanUiDraw.framed(g, px, hy, pw, navH, 2, PlanUiDraw.withAlpha(roleCol.value(), 0x24), PlanUiDraw.withAlpha(roleCol.value(), 0x80));
+        String fr = chrome.fit(roleText, pw - 6);
+        com.huanghuang.rsintegration.port.Draw.drawString(g, font, fr, px + (pw - font.width(fr)) / 2, PlanUiDraw.textCenterY(font, hy, navH), roleCol.value(), false);
+        hitLayer.addClippedTip(px, hy, pw, navH, y, y + h, PlanTooltips.of(
+                PlanTooltips.titleText(node.referenceOnly ? ChatFormatting.AQUA : (node.prerequisiteBlocked || node.missingCount > 0) ? ChatFormatting.RED : isCraft ? ChatFormatting.AQUA : ChatFormatting.GREEN, roleText),
+                PlanTooltips.body(node.referenceOnly ? "rsi.plan.tooltip.role_ref_desc" : isCraft ? (node.prerequisiteBlocked ? "rsi.plan.tooltip.role_blocked_desc" : "rsi.plan.tooltip.role_craft_desc")
+                        : (node.missingCount > 0 ? "rsi.plan.tooltip.role_missing_desc" : "rsi.plan.tooltip.role_stock_desc"))));
+
+        int divY = hy + navH + 5, ct = divY + 3, cb = y + h - 2, vpH = Math.max(1, cb - ct);
+        com.huanghuang.rsintegration.port.Draw.fill(g, ix, divY, ix + iw, divY + 1, Color.BORDER.value());
+        com.huanghuang.rsintegration.port.Draw.enableScissor(g, x + 1, ct, x + w - 1, cb);
+        int cy = ct + 3 - mainScroll.offset(), startY = cy;
+        try {
+            cy = renderNodeHeaderCard(g, isCraft, ix, cy, iw, ct, cb, mx, my);
+            if (!previewFailure.isEmpty()) cy = drawErrorBanner(g, cleanMessage(previewFailure.get(0)), ix, cy, iw) + 4;
+            if (!isCraft && !node.referenceOnly) cy = renderUpstreamConsumers(g, ix, cy, iw, ct, cb, mx, my);
+            cy = renderNodeActions(g, isCraft, ix, cy, iw, ct, cb, mx, my);
+            if (isCraft) {
+                String ml = resolveWorkstationName(node.step);
+                chrome.label(g, text("current_recipe").getString(), ix, cy, iw / 2, Color.MUTED);
+                chrome.label(g, ml, ix + iw - Math.min(iw / 2, font.width(ml)), cy, iw / 2, node.prerequisiteBlocked ? Color.ERROR : Color.ACCENT);
+                cy = renderUnifiedSlotRecipe(g, node, ix, cy + 12, iw, ct, cb) + 6;
+            }
+            List<ConditionRow> notes = buildStepNotes(node);
+            if (!notes.isEmpty()) {
+                com.huanghuang.rsintegration.port.Draw.fill(g, ix, cy, ix + iw, cy + 1, Color.BORDER.value());
+                chrome.label(g, Component.translatable("rsi.plan.workspace.step_notes_header").getString(), ix, cy + 5, iw, Color.MUTED);
+                cy += 17;
+                for (ConditionRow n : notes) {
+                    List<String> ls = UiDraw.wrap(font, n.detail(), Math.max(20, iw - 12));
+                    int nh = 6 + ls.size() * (font.lineHeight + 1);
+                    PlanUiDraw.card(g, ix, cy, iw, nh, Color.SURFACE.value(), Color.BORDER.value(), n.color().value());
+                    int ly = cy + 3;
+                    for (String l : ls) { com.huanghuang.rsintegration.port.Draw.drawString(g, font, l, ix + 6, ly, Color.TEXT.value(), false); ly += font.lineHeight + 1; }
+                    cy += nh + 3;
+                }
+            }
+        } finally { com.huanghuang.rsintegration.port.Draw.disableScissor(g); }
+        mainScroll.setExtent(cy - startY + 6, vpH);
+        UiDraw.scrollbar(g, mainScroll, x + w - 4, ct + 2, vpH - 4, 2, 10, Color.SURFACE.value(), Color.ACCENT.value());
+    }
+
+    private int renderNodeHeaderCard(PoseStack g, boolean isCraft, int ix, int cy, int iw, int ct, int cb, int mx, int my) {
+        PlanUiDraw.well(g, ix, cy, iw, 52);
+        PlanUiDraw.slot(g, ix + 5, cy + 5, 22, 22);
+        ItemStack st = node.lockedMaterial != null && !node.lockedMaterial.isEmpty() ? node.lockedMaterial : node.displayStack;
+        FluidTokenRenderer.render(g, st, ix + 8, cy + 8);
+        chrome.label(g, st.getHoverName().getString(), ix + 31, cy + 7, iw - 35, Color.TEXT);
+        String stat = isCraft ? text("quantity", node.amount, node.productionAmount).getString()
+                : node.missingCount > 0 ? Component.translatable("rsi.plan.workspace.short_missing").getString() + " " + plainQty(st, node.missingCount)
+                        + " · " + Component.translatable("rsi.plan.workspace.label_stock").getString() + " " + plainQty(st, node.available)
+                : text("availability", node.needed > 0 ? node.needed : node.amount, node.available, node.missingCount).getString();
+        chrome.label(g, stat, ix + 31, cy + 18, iw - 35, !isCraft && node.missingCount > 0 ? Color.ERROR : Color.MUTED);
+
+        boolean showBm = !isCraft && !node.referenceOnly && node.missingCount > 0 && !plan.outcome().incomplete();
+        int by = cy + 31, bmW = showBm ? 24 : 0, jeiW = 30, locW = Math.max(40, iw - 10 - jeiW - (showBm ? bmW + 3 : 0) - 3);
+        drawBtn(g, text("locate_short").getString(), ix + 5, by, locW, 16, false, true, mx, my, () -> onLocateInTree.accept(node), null, ct, cb);
+        hitLayer.addClippedTip(ix + 5, by, locW, 16, ct, cb, PlanTooltips.action("rsi.plan.details.locate_short", "rsi.plan.tooltip.locate_step"));
+        drawBtn(g, "JEI", ix + 8 + locW, by, jeiW, 16, false, node.step != null, mx, my, () -> { if (node.step != null) openRecipe.accept(node.step.recipeId()); }, null, ct, cb);
+        hitLayer.addClippedTip(ix + 8 + locW, by, jeiW, 16, ct, cb, node.step != null
+                ? PlanTooltips.action("rsi.plan.tooltip.open_jei_title", "rsi.plan.tooltip.open_jei")
+                : PlanTooltips.of(PlanTooltips.title(ChatFormatting.GOLD, "rsi.plan.tooltip.open_jei_disabled_title"), PlanTooltips.body("rsi.plan.tooltip.open_jei_disabled")));
+        if (showBm) {
+            int bmX = ix + 11 + locW + jeiW;
+            drawBtn(g, "★", bmX, by, bmW, 16, false, true, mx, my, () -> onBookmark.accept(st, node.missingCount), null, ct, cb);
+            hitLayer.addClippedTip(bmX, by, bmW, 16, ct, cb, PlanTooltips.of(PlanTooltips.title(ChatFormatting.GREEN, "rsi.plan.tooltip.bookmark_item_title"),
+                    PlanTooltips.body("rsi.plan.tooltip.bookmark_item_body", plainQty(st, node.missingCount))));
+        }
+        return cy + 58;
+    }
+
+    private int renderUpstreamConsumers(PoseStack g, int ix, int cy, int iw, int ct, int cb, int mx, int my) {
+        List<ConsumerEntry> consumers = consumersByKey.getOrDefault(node.key, List.of());
+        if (consumers.isEmpty()) return cy;
+        ItemStack st = node.lockedMaterial != null && !node.lockedMaterial.isEmpty() ? node.lockedMaterial : node.displayStack;
+        chrome.label(g, Component.translatable("rsi.plan.workspace.upstream_consumers").getString(), ix, cy, iw, Color.WARNING);
+        cy += 12;
+        for (ConsumerEntry e : consumers) {
+            int ch = 28;
+            boolean hov = mx >= ix && mx < ix + iw && my >= Math.max(cy, ct) && my < Math.min(cy + ch, cb);
+            PlanUiDraw.card(g, ix, cy, iw, ch, hov ? Color.HOVER.value() : (e.hasAlt() ? Color.WARNING_SURFACE : Color.SURFACE).value(),
+                    hov ? Color.ACTIVE_BORDER.value() : (e.hasAlt() ? Color.WARNING_BORDER : Color.BORDER).value(), (e.hasAlt() ? Color.WARNING : Color.ACCENT).value());
+            PlanUiDraw.slot(g, ix + 5, cy + 4, 20, 20);
+            FluidTokenRenderer.render(g, e.stepNode().displayStack, ix + 7, cy + 6);
+            String cta = Component.translatable(e.hasAlt() ? "rsi.plan.workspace.go_switch_route" : "rsi.plan.workspace.inspect_step").getString();
+            int cw = font.width(cta) + 6, cx = ix + iw - 4 - cw;
+            if (e.hasAlt()) com.huanghuang.rsintegration.port.Draw.fill(g, cx, cy + 4, cx + cw, cy + 14, PlanUiDraw.withAlpha(Color.WARNING.value(), 0x2D));
+            com.huanghuang.rsintegration.port.Draw.drawString(g, font, cta, cx + 3, cy + 5, (e.hasAlt() ? Color.WARNING : Color.MUTED).value(), false);
+            chrome.label(g, e.stepNode().displayStack.getHoverName().getString(), ix + 29, cy + 4, Math.max(10, cx - (ix + 31)), Color.TEXT);
+            chrome.label(g, Component.translatable("rsi.plan.workspace.label_consume").getString() + " " + plainQty(st, e.amountUsed()) + " · " + e.machineLabel(), ix + 29, cy + 16, iw - 33, Color.MUTED);
+            hitLayer.addClippedAction(ix, cy, iw, ch, ct, cb, () -> {
+                if (e.hasAlt()) openRecipesFor(e.stepNode()); else open(e.stepNode());
+                if (onFocusTreeNode != null) onFocusTreeNode.accept(e.stepNode());
+            }, null);
+            hitLayer.addClippedTip(ix, cy, iw, ch, ct, cb, PlanTooltips.of(
+                    PlanTooltips.title(e.hasAlt() ? ChatFormatting.GOLD : ChatFormatting.AQUA, "rsi.plan.tooltip.upstream_title", e.stepNode().displayStack.getHoverName()),
+                    PlanTooltips.body(e.hasAlt() ? "rsi.plan.tooltip.upstream_switch_desc" : "rsi.plan.tooltip.upstream_inspect_desc"),
+                    PlanTooltips.hint(e.hasAlt() ? "rsi.plan.tooltip.upstream_switch" : "rsi.plan.tooltip.upstream_inspect")));
+            cy += ch + 3;
+        }
+        return cy + 3;
+    }
+
+    private int renderNodeActions(PoseStack g, boolean isCraft, int ix, int cy, int iw, int ct, int cb, int mx, int my) {
+        boolean hasCycle = node.containsCycle();
+        int candCount = recipes.totalCandidates();
+        if (node.depth > 0 && !hasCycle && !node.referenceOnly && (isCraft || candCount > 0 || recipes.stockOnlySelected())) {
+            boolean stockOnly = recipes.stockOnlySelected();
+            int half = (iw - 3) / 2;
+            drawBtn(g, text("craft").getString(), ix, cy, half, 17, !stockOnly, !waiting.getAsBoolean(), mx, my, recipes::resumeCrafting, null, ct, cb);
+            hitLayer.addClippedTip(ix, cy, half, 17, ct, cb, PlanTooltips.of(PlanTooltips.title(ChatFormatting.AQUA, "rsi.plan.details.craft"),
+                    PlanTooltips.body("rsi.plan.tooltip.policy_craft"), PlanTooltips.hint(!stockOnly ? "rsi.plan.tooltip.policy_craft_active" : "rsi.plan.tooltip.policy_craft_hint")));
+            drawBtn(g, text("stock").getString(), ix + half + 3, cy, iw - half - 3, 17, stockOnly, !waiting.getAsBoolean(), mx, my,
+                    () -> { if (!stockOnly) recipes.selectNoRecipe(); }, null, ct, cb);
+            hitLayer.addClippedTip(ix + half + 3, cy, iw - half - 3, 17, ct, cb, PlanTooltips.of(
+                    PlanTooltips.title(stockOnly ? ChatFormatting.GOLD : ChatFormatting.AQUA, "rsi.plan.details.stock"),
+                    PlanTooltips.body("rsi.plan.tooltip.policy_stock"), PlanTooltips.hint(stockOnly ? "rsi.plan.tooltip.policy_stock_active" : "rsi.plan.tooltip.policy_stock_hint")));
+            cy += 21;
+        }
+        boolean canMat = node.materialLockKey != null && node.materialOptions.size() > 1;
+        boolean canRec = !hasCycle && !node.referenceOnly && (candCount > 0 || recipes.canForgetPreference());
+        if (canMat || canRec) {
+            String rl = text("recipes").getString() + (candCount > 0 ? " (" + candCount + ")" : "");
+            var mTip = PlanTooltips.action("rsi.plan.details.material_choices", "rsi.plan.tooltip.material_choices", "rsi.plan.tooltip.material_choices_hint");
+            var rTip = PlanTooltips.action("rsi.plan.details.recipes", "rsi.plan.tooltip.switch_recipe", "rsi.plan.tooltip.switch_recipe_hint");
+            Runnable openMat = () -> { variants = true; recipePage = false; resetSearch(); };
+            Runnable openRec = () -> { recipePage = true; variants = false; resetSearch(); bindRecipes(); };
+            if (canMat && canRec) {
+                int half = (iw - 3) / 2;
+                drawBtn(g, text("material_choices").getString(), ix, cy, half, 18, false, true, mx, my, openMat, null, ct, cb);
+                hitLayer.addClippedTip(ix, cy, half, 18, ct, cb, mTip);
+                drawBtn(g, rl, ix + half + 3, cy, iw - half - 3, 18, false, true, mx, my, openRec, null, ct, cb);
+                hitLayer.addClippedTip(ix + half + 3, cy, iw - half - 3, 18, ct, cb, rTip);
+            } else {
+                drawBtn(g, canMat ? text("material_choices").getString() : rl, ix, cy, iw, 18, false, true, mx, my, canMat ? openMat : openRec, null, ct, cb);
+                hitLayer.addClippedTip(ix, cy, iw, 18, ct, cb, canMat ? mTip : rTip);
+            }
+            cy += 23;
+        }
+        return cy;
+    }
+
+    private int renderUnifiedSlotRecipe(PoseStack g, PlanTreeNode stepNode, int x, int y, int w, int ct, int cb) {
+        PlanStep step = stepNode.step;
+        List<ItemStack> inputs = step.inputs();
+        int slot = 20, gap = 2, outSize = 24, maxCols = Math.max(1, (Math.max(slot, w - 40 - outSize) + gap) / (slot + gap));
+        boolean shaped = step.recipeWidth() > 0 && step.recipeWidth() <= 3 && step.recipeHeight() > 0 && step.recipeHeight() <= 3
+                && inputs.size() <= step.recipeWidth() * step.recipeHeight() && maxCols >= step.recipeWidth();
+        int cols = shaped ? step.recipeWidth() : Math.min(maxCols, Math.max(1, inputs.size()));
+        int rows = shaped ? step.recipeHeight() : Math.max(1, (inputs.size() + cols - 1) / cols);
+        int gridH = rows * slot + (rows - 1) * gap, boxH = Math.max(outSize + 10, gridH + 10);
+        PlanUiDraw.well(g, x, y, w, boxH);
+        int sx0 = x + 5, sy0 = y + (boxH - gridH) / 2, total = shaped ? step.recipeWidth() * step.recipeHeight() : inputs.size();
+        for (int i = 0; i < total; i++) {
+            int sx = sx0 + (i % cols) * (slot + gap), sy = sy0 + (i / cols) * (slot + gap);
+            ItemStack st = i < inputs.size() ? inputs.get(i) : ItemStack.EMPTY;
+            DemandRole role = i < inputs.size() ? step.inputRole(i) : DemandRole.CONSUMED;
+            int rim = role == DemandRole.CATALYST ? Color.REFERENCE.value() : role == DemandRole.FUEL ? Color.WARNING.value()
+                    : role == DemandRole.DURABILITY ? Color.WARNING_BORDER.value() : 0;
+            PlanUiDraw.slot(g, sx, sy, slot, slot, rim);
+            if (!st.isEmpty()) {
+                FluidTokenRenderer.render(g, st, sx + 2, sy + 2);
+                if (st.getCount() > 1 || FluidTokenItem.isToken(st)) drawSlotOverlay(g, FluidTokenRenderer.compactQuantity(st, st.getCount()), sx + slot - 1, sy + slot - 9);
+                List<Component> tip = new ArrayList<>(Minecraft.getInstance().screen.getTooltipFromItem(st));
+                String rk = switch (role) {
+                    case CATALYST -> "rsi.plan.workspace.role_catalyst";
+                    case FUEL -> "rsi.plan.workspace.role_fuel";
+                    case DURABILITY -> "rsi.plan.workspace.role_durability";
+                    default -> "rsi.plan.workspace.role_consumed";
+                };
+                tip.add(Component.translatable(rk, FluidTokenRenderer.compactQuantity(st, st.getCount()))
+                        .withStyle(role == DemandRole.CONSUMED ? ChatFormatting.GRAY : ChatFormatting.AQUA));
+                hitLayer.addClippedTip(sx, sy, slot, slot, ct, cb, tip);
+            }
+        }
+        int outX = x + w - 5 - outSize, inEnd = sx0 + cols * (slot + gap), midX = inEnd + Math.max(2, (outX - inEnd - 18) / 2), midY = y + boxH / 2;
+        if (recipePreview != null) recipePreview.drawCategoryIcon(g, step.recipeId(), midX + 2, midY - 12, 14);
+        int ay = midY + 4, ac = Color.ACCENT.value();
+        com.huanghuang.rsintegration.port.Draw.fill(g, midX, ay, midX + 14, ay + 2, ac);
+        com.huanghuang.rsintegration.port.Draw.fill(g, midX + 11, ay - 2, midX + 13, ay + 4, ac);
+        com.huanghuang.rsintegration.port.Draw.fill(g, midX + 13, ay - 1, midX + 15, ay + 3, ac);
+
+        int outY = y + (boxH - outSize) / 2;
+        PlanUiDraw.slot(g, outX, outY, outSize, outSize, ac);
+        ItemStack out = step.output().isEmpty() ? stepNode.displayStack : step.output();
+        if (!out.isEmpty()) {
+            FluidTokenRenderer.render(g, out, outX + 4, outY + 4);
+            if (out.getCount() > 1) drawSlotOverlay(g, PlanRenderEngine.formatCompact(out.getCount()), outX + outSize - 2, outY + outSize - 9);
+            List<Component> tip = new ArrayList<>(Minecraft.getInstance().screen.getTooltipFromItem(out));
+            tip.add(Component.translatable("rsi.plan.workspace.role_output", FluidTokenRenderer.compactQuantity(out, Math.max(1, out.getCount()))).withStyle(ChatFormatting.AQUA));
+            hitLayer.addClippedTip(outX, outY, outSize, outSize, ct, cb, tip);
+        }
+        return y + boxH;
+    }
+
+    private List<ConditionRow> buildStepNotes(PlanTreeNode t) {
+        List<ConditionRow> notes = new ArrayList<>();
+        if (t.prerequisiteBlocked && t.warnings.isEmpty()) notes.add(new ConditionRow("", text("blocked_reason_generic").getString(), Severity.ERROR, Color.ERROR, t));
+        for (Component w : t.warnings) {
+            String v = cleanMessage(w);
+            if (!v.isEmpty()) { Severity s = classifySeverity(w, t.prerequisiteBlocked, Set.of()); notes.add(new ConditionRow("", v, s, colorFor(s), t)); }
+        }
+        if (t.parallelPlan != null) {
+            ParallelPlan pp = t.parallelPlan;
+            List<String> parts = new ArrayList<>();
+            if (pp.workerCount() > 1) parts.add(text("parallel_multi", pp.workerCount(), pp.shareSummary()).getString());
+            else if (pp.totalOperations() > 1) parts.add(text("parallel_single", pp.totalOperations()).getString());
+            if (pp.fuelItems() > 0) parts.add(text("parallel_fuel", pp.fuelItems()).getString());
+            if (pp.catalystItems() > 0) parts.add(text("parallel_catalyst", pp.catalystItems()).getString());
+            if (pp.durabilityItems() > 0) parts.add(text("parallel_tool", pp.durabilityItems()).getString());
+            if (!parts.isEmpty()) notes.add(new ConditionRow("", String.join(" · ", parts), Severity.INFO, Color.ACCENT, t));
+            if (pp.limitedBy() != null && !pp.limitedBy().isBlank()) {
+                String lt = PlanRenderEngine.formatParallelLimit(pp.limitedBy());
+                if (!lt.isEmpty()) {
+                    boolean warn = !"rsi.plan.parallel.limit.single_machine".equals(pp.limitedBy());
+                    notes.add(new ConditionRow("", lt, warn ? Severity.WARNING : Severity.INFO, warn ? Color.WARNING : Color.MUTED, t));
+                }
+            }
+        }
+        for (Component h : t.hints) { String v = cleanMessage(h); if (!v.isEmpty()) notes.add(new ConditionRow("", v, Severity.INFO, Color.ACCENT, t)); }
+        notes.sort(Comparator.comparingInt(r -> r.severity().ordinal()));
+        return notes;
+    }
+
+    // ── Detail Subpages: Variant Picker & Recipe Picker ─────────
+
+    private void renderDetailSubpage(PoseStack g, int x, int y, int w, int h, int mx, int my) {
+        int pad = compact ? 6 : 8, ix = x + pad, iw = Math.max(1, w - pad * 2), top = y + 6;
+        Runnable backFn = () -> { variants = false; recipePage = false; recipes.clearSearch(); resetSearch(); };
+        var backTip = PlanTooltips.action("rsi.plan.tooltip.back_step_title", "rsi.plan.tooltip.back_step_body", "rsi.plan.tooltip.shortcut_esc");
+        if (!variants) {
+            String fl = Component.translatable("rsi.plan.recipe_picker.forget").getString();
+            int fw = Math.min(Math.max(32, font.width(fl) + 12), Math.max(48, iw * 2 / 5)), bw = Math.max(20, iw - fw - 4);
+            boolean canForget = recipes.canForgetPreference() && !waiting.getAsBoolean();
+            drawBtn(g, text("back_step").getString(), ix, top, bw, 18, false, true, mx, my, backFn, null, y, y + h);
+            hitLayer.addClippedTip(ix, top, bw, 18, y, y + h, backTip);
+            drawBtn(g, fl, ix + bw + 4, top, fw, 18, false, canForget, mx, my, recipes::forgetCurrentPreference, null, y, y + h);
+            hitLayer.addClippedTip(ix + bw + 4, top, fw, 18, y, y + h, PlanTooltips.of(
+                    PlanTooltips.title(canForget ? ChatFormatting.AQUA : ChatFormatting.GRAY, "rsi.plan.recipe_picker.forget"),
+                    PlanTooltips.body(canForget ? "rsi.plan.tooltip.forget_preference" : "rsi.plan.tooltip.forget_preference_empty")));
+        } else {
+            drawBtn(g, text("back_step").getString(), ix, top, iw, 18, false, true, mx, my, backFn, null, y, y + h);
+            hitLayer.addClippedTip(ix, top, iw, 18, y, y + h, backTip);
+        }
+        top += 22;
+        if (!previewFailure.isEmpty()) top = drawErrorBanner(g, cleanMessage(previewFailure.get(0)), ix, top, iw) + 4;
+
+        if (variants) {
+            variantSearchBounds = new Rect(ix, top, iw, 18);
+            PlanUiDraw.well(g, ix, top, iw, 18);
+            search.setPosition(ix + 6, PlanUiDraw.textCenterY(font, top, 18));
+            search.setWidth(Math.max(10, iw - 12)); search.setTextColor(Color.TEXT.value());
+            search.visible = search.active = true; search.render(g, mx, my, 0);
+            int lt = top + 22, lb = y + h - 4, rh = 28;
+            List<VariantRow> matched = variantRows.stream()
+                    .filter(r -> MaterialSearchMatcher.matches(r.title() + " " + r.detail(), r.detail(), search.getValue())).toList();
+            variantScroll.setExtent(matched.size() * (rh + 3), Math.max(1, lb - lt));
+            com.huanghuang.rsintegration.port.Draw.enableScissor(g, x + 1, lt, x + w - 1, lb);
+            try {
+                int ry = lt - variantScroll.offset();
+                for (VariantRow row : matched) {
+                    if (ry + rh > lt && ry < lb) {
+                        boolean hov = mx >= ix && mx < ix + iw - 4 && my >= Math.max(ry, lt) && my < Math.min(ry + rh, lb);
+                        PlanUiDraw.card(g, ix, ry, iw - 4, rh, (hov ? Color.HOVER : Color.SURFACE).value(),
+                                (row.color() == Color.ACCENT ? Color.ACCENT : Color.BORDER).value(), 0);
+                        int tx = ix + 5;
+                        if (!row.stack().isEmpty()) {
+                            PlanUiDraw.slot(g, ix + 4, ry + 4, 20, 20);
+                            FluidTokenRenderer.render(g, row.stack(), ix + 6, ry + 6);
+                            tx = ix + 28;
+                        }
+                        chrome.label(g, row.title(), tx, ry + 4, iw - 8 - (tx - ix), row.color());
+                        chrome.label(g, row.detail(), tx, ry + 16, iw - 8 - (tx - ix), Color.MUTED);
+                        hitLayer.addClippedAction(ix, ry, iw - 4, rh, lt, lb, () -> { if (!waiting.getAsBoolean()) onMaterial.accept(node, row.stack()); }, null);
+                        if (!row.stack().isEmpty()) hitLayer.addClippedItemTip(ix, ry, iw - 4, rh, lt, lb, row.stack(), List.of());
+                        else hitLayer.addClippedTip(ix, ry, iw - 4, rh, lt, lb, PlanTooltips.action("rsi.plan.tooltip.auto_material_title", "rsi.plan.details.material_scope"));
+                    }
+                    ry += rh + 3;
+                }
+            } finally { com.huanghuang.rsintegration.port.Draw.disableScissor(g); }
+            UiDraw.scrollbar(g, variantScroll, x + w - 4, lt, Math.max(1, lb - lt), 2, 10, Color.SURFACE.value(), Color.ACCENT.value());
+        } else if (node.containsCycle()) {
+            int ly = top + 4;
+            for (String l : UiDraw.wrap(font, text("cycle").getString(), iw)) { com.huanghuang.rsintegration.port.Draw.drawString(g, font, l, ix, ly, Color.ERROR.value(), false); ly += font.lineHeight + 2; }
+        } else {
+            recipeVisible = true;
+            recipes.layoutEmbedded(x + 2, top, Math.max(1, w - 4), Math.max(1, y + h - top - 3));
+            recipes.render(g, mx, my);
+        }
+    }
+
+    // ── Input Routing ───────────────────────────────────────────
+
+    public boolean mouseClicked(double x, double y, int button) {
+        if (!contains(x, y)) { releaseFocus(); return false; }
+        keyboardFocus = true;
+        if (search.visible && button == 0 && ((variantSearchBounds != null && variantSearchBounds.contains(x, y)) || search.mouseClicked(x, y, button))) {
+            search.setFocus(true); search.mouseClicked(x, y, button); recipes.searchBox().setFocus(false); return true;
+        }
+        search.setFocus(false);
+        if (recipeVisible && recipes.contains(x, y)) { if (!waiting.getAsBoolean()) recipes.mouseClicked(x, y, button); return true; }
+        hitLayer.mouseClicked(x, y, button);
+        return true;
+    }
+
+    public boolean mouseScrolled(double x, double y, double delta) {
+        if (!contains(x, y)) return false;
+        if (recipeVisible && recipes.contains(x, y)) return recipes.mouseScrolled(x, y, delta);
+        (mode == Mode.DETAIL && variants ? variantScroll : mainScroll).wheel(delta, 28);
+        return true;
+    }
+
+    public boolean keyPressed(int key, int scan, int mods) {
+        if (key == GLFW.GLFW_KEY_ESCAPE) {
+            if (mode != Mode.DETAIL) return false;
+            if (variants || recipePage) { variants = false; recipePage = false; recipes.clearSearch(); resetSearch(); }
+            else showSummary();
+            return true;
+        }
+        if (!keyboardFocus) return false;
+        if (search.visible && search.isFocused()) { search.keyPressed(key, scan, mods); return true; }
+        if (recipeVisible && !waiting.getAsBoolean()) { recipes.keyPressed(key, scan, mods); return true; }
+        return false;
+    }
+
+    public boolean charTyped(char ch, int mods) {
+        if (!keyboardFocus) return false;
+        if (search.visible && search.isFocused()) return search.charTyped(ch, mods);
+        return recipeVisible && recipes.charTyped(ch, mods);
+    }
+
+    // ── Drawing Helpers ─────────────────────────────────────────
+
+    private void navigateStep(int delta) {
+        if (stepNodes.isEmpty()) return;
+        PlanTreeNode target = stepNodes.get(Math.floorMod(Math.max(0, stepNodes.indexOf(node)) + delta, stepNodes.size()));
+        open(target);
+        if (onFocusTreeNode != null) onFocusTreeNode.accept(target);
+    }
+
+    private void drawBtn(PoseStack g, String label, int x, int y, int w, int h, boolean sel, boolean en,
+                         int mx, int my, @Nullable Runnable click, @Nullable Runnable rClick, int ct, int cb) {
+        boolean vis = y + h > ct && y < cb, hov = vis && en && mx >= x && mx < x + w && my >= Math.max(y, ct) && my < Math.min(y + h, cb);
+        PlanUiDraw.bevelButton(g, x, y, w, h, (sel ? Color.SELECTED : hov ? Color.HOVER : Color.BUTTON).value(),
+                (sel || hov ? Color.ACTIVE_BORDER : Color.BORDER).value(), sel);
+        String t = chrome.fit(label, w - 4);
+        com.huanghuang.rsintegration.port.Draw.drawString(g, font, t, x + (w - font.width(t)) / 2, PlanUiDraw.textCenterY(font, y, h), (!en ? Color.DISABLED : sel ? Color.ACCENT : Color.TEXT).value(), false);
+        if (en && vis) hitLayer.addClippedAction(x, y, w, h, ct, cb, click, rClick);
+    }
+
+    private void drawConfigBtn(PoseStack g, String label, int x, int y, int w, int h, boolean warn, boolean en,
+                               Color tc, int mx, int my, @Nullable Runnable click, @Nullable Runnable rClick, int ct, int cb) {
+        boolean vis = y + h > ct && y < cb, hov = vis && en && mx >= x && mx < x + w && my >= Math.max(y, ct) && my < Math.min(y + h, cb);
+        PlanUiDraw.bevelButton(g, x, y, w, h, (warn ? Color.WARNING_SURFACE : hov ? Color.HOVER : Color.BUTTON).value(),
+                (warn ? Color.WARNING : hov ? Color.ACTIVE_BORDER : Color.BORDER).value(), warn);
+        String t = chrome.fit(label, w - 6);
+        com.huanghuang.rsintegration.port.Draw.drawString(g, font, t, x + (w - font.width(t)) / 2, PlanUiDraw.textCenterY(font, y, h), tc.value(), false);
+        if (en && vis) hitLayer.addClippedAction(x, y, w, h, ct, cb, click, rClick);
+    }
+
+    private void drawConditionsLink(PoseStack g, int x, int y, int w, int h, int count, Color col,
+                                    int mx, int my, Runnable click, int ct, int cb) {
+        boolean vis = y + h > ct && y < cb, hov = vis && mx >= x && mx < x + w && my >= Math.max(y, ct) && my < Math.min(y + h, cb);
+        if (hov) com.huanghuang.rsintegration.port.Draw.fill(g, x - 1, y, x + w, y + h, PlanUiDraw.withAlpha(Color.HOVER.value(), 0xB0));
+        int ty = PlanUiDraw.textCenterY(font, y, h);
+        String prefix = (tipsExpanded ? "▾ " : "▸ ") + Component.translatable("rsi.plan.details.conditions", "").getString().strip(), sep = " · ";
+        Component num = Component.literal(String.valueOf(count)).withStyle(ChatFormatting.BOLD);
+        String fp = chrome.fit(prefix, Math.max(10, w - font.width(sep) - font.width(num)));
+        com.huanghuang.rsintegration.port.Draw.drawString(g, font, fp, x, ty, (hov ? Color.ACCENT : Color.TEXT).value(), false);
+        int cx = x + font.width(fp);
+        if (cx + font.width(sep) + font.width(num) <= x + w) {
+            com.huanghuang.rsintegration.port.Draw.drawString(g, font, sep, cx, ty, Color.MUTED.value(), false);
+            com.huanghuang.rsintegration.port.Draw.drawString(g, font, num, cx + font.width(sep), ty, col.value(), false);
+        }
+        if (vis) hitLayer.addClippedAction(x, y, w, h, ct, cb, click, null);
+    }
+
+    private int drawErrorBanner(PoseStack g, String message, int ix, int cy, int iw) {
+        List<String> lines = UiDraw.wrap(font, message, Math.max(20, iw - 12));
+        int bh = Math.max(18, 6 + lines.size() * (font.lineHeight + 1));
+        PlanUiDraw.card(g, ix, cy, iw, bh, Color.ERROR_SURFACE.value(), Color.ERROR.value(), Color.ERROR.value());
+        int ly = cy + 3;
+        for (String l : lines) { com.huanghuang.rsintegration.port.Draw.drawString(g, font, l, ix + 6, ly, Color.ERROR.value(), false); ly += font.lineHeight + 1; }
+        return cy + bh;
+    }
+
+    private int drawWrappedCard(PoseStack g, int ix, int cy, int iw, String title, String body, int fill, int border, Color titleColor, int bodyColor) {
+        List<String> lines = UiDraw.wrap(font, body, Math.max(20, iw - 14));
+        int rh = 14 + lines.size() * (font.lineHeight + 1);
+        PlanUiDraw.card(g, ix, cy, iw, rh, fill, border, titleColor.value());
+        chrome.label(g, title, ix + 6, cy + 3, iw - 10, titleColor);
+        int ly = cy + 13;
+        for (String l : lines) { com.huanghuang.rsintegration.port.Draw.drawString(g, font, l, ix + 6, ly, bodyColor, false); ly += font.lineHeight + 1; }
+        return cy + rh;
+    }
+
+    private void drawSlotOverlay(PoseStack g, String text, int rightX, int y) {
+        g.pushPose(); g.translate(0, 0, 200);
+        com.huanghuang.rsintegration.port.Draw.drawString(g, font, text, rightX - font.width(text), y, 0xFFFFFFFF, true);
+        g.popPose();
+    }
+
+    private void resetSearch() { variantScroll.reset(); search.setValue(""); search.setFocus(false); recipes.searchBox().setFocus(false); }
+
+    private String resolveWorkstationName(PlanStep step) {
+        if (step == null) return "";
+        if (step.modType() != null) {
+            String bound = PlanRenderEngine.findBoundMachineLabel(step.modType().id(), step.recipeId());
+            if (bound != null && !bound.isBlank()) return bound;
+        }
+        if (recipePreview != null) {
+            var st = recipePreview.workstationName(step.recipeId());
+            if (st.isPresent() && !st.get().getString().isBlank()) return st.get().getString();
+        }
+        return step.modType() != null ? PlanRenderEngine.formatMachineLabel(step) : Component.translatable("rsi.plan.workspace.recursive_crafting").getString();
+    }
+
+    private static String plainQty(ItemStack stack, long amount) {
+        String n = PlanRenderEngine.formatCompact(amount);
+        return FluidTokenItem.isToken(stack) ? n + " mB" : n;
+    }
+    private static Component text(String key, Object... args) { return Component.translatable("rsi.plan.details." + key, args); }
+}

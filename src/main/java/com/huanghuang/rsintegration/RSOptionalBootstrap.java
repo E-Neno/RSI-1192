@@ -1,0 +1,141 @@
+package com.huanghuang.rsintegration;
+import com.huanghuang.rsintegration.core.RsiCore;
+
+
+
+import com.huanghuang.rsintegration.network.binding.AltarBinding;
+import com.huanghuang.rsintegration.network.binding.AltarBindingRegistry;
+import com.huanghuang.rsintegration.network.binding.RSBindingHook;
+import com.huanghuang.rsintegration.feature.resonance.magic.ResonantMagicBlockEntities;
+import com.huanghuang.rsintegration.feature.resonance.magic.client.ResonantMagicBindingHintOverlay;
+import com.huanghuang.rsintegration.feature.resonance.magic.client.ResonantMagicHud;
+import com.huanghuang.rsintegration.network.RSIntegrationNetwork;
+import com.huanghuang.rsintegration.feature.resonance.disk.ResonanceDiskFactory;
+import com.huanghuang.rsintegration.feature.resonance.disk.ResonanceDiskWrapper;
+import com.huanghuang.rsintegration.feature.resonance.disk.ResonanceDiskItem;
+import com.huanghuang.rsintegration.feature.resonance.api.ResonanceStorageResolvers;
+import com.huanghuang.rsintegration.feature.resonance.bridge.RSResonanceDiskAccess;
+import com.huanghuang.rsintegration.feature.resonance.passive.PassiveEffectEngine;
+import com.huanghuang.rsintegration.feature.sidepanel.client.RSSidePanelClient;
+import com.huanghuang.rsintegration.feature.sidepanel.RSSidePanelModule;
+import com.huanghuang.rsintegration.feature.sidepanel.RSSidePanelNetworkHandler;
+import com.huanghuang.rsintegration.client.input.RSIKeyBindings;
+import com.huanghuang.rsintegration.feature.voidupgrade.RSVoidUpgradeItem;
+import com.huanghuang.rsintegration.feature.voidupgrade.network.VoidUpgradeNetworkHandler;
+import com.huanghuang.rsintegration.crafting.progress.protocol.MonitorOpenPacket;
+import com.huanghuang.rsintegration.mods.rs.RSGridSearchCache;
+import com.huanghuang.rsintegration.mods.rs.monitor.RsMonitorNavigationClient;
+import com.huanghuang.rsintegration.mods.rs.monitor.RsMonitorNavigationServer;
+import com.huanghuang.rsintegration.mods.rs.monitor.RsMonitorPackets;
+import com.huanghuang.rsintegration.storage.StorageBackendDescriptors;
+import com.huanghuang.rsintegration.storage.disk.rs.UnifiedDiskFactory;
+import com.huanghuang.rsintegration.storage.disk.rs.UnifiedDiskRoot;
+import com.huanghuang.rsintegration.storage.disk.rs.UnifiedDiskItem;
+import com.huanghuang.rsintegration.storage.disk.rs.UnifiedDiskEvents;
+import com.huanghuang.rsintegration.storage.disk.rs.UnifiedDiskTooltipPackets;
+import com.huanghuang.rsintegration.storage.disk.rs.UnifiedDiskTooltipClient;
+import com.huanghuang.rsintegration.storage.disk.rs.RSInfiniteDiskTooltip;
+import com.huanghuang.rsintegration.storage.disk.rs.InfiniteDiskItem;
+import com.refinedmods.refinedstorage.api.network.INetwork;
+import com.refinedmods.refinedstorage.api.storage.StorageType;
+import com.refinedmods.refinedstorage.apiimpl.API;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.item.Item;
+import net.minecraftforge.eventbus.api.IEventBus;
+import net.minecraftforge.common.MinecraftForge;
+
+/** All code in this class is linked only after Forge confirms RS is present. */
+public final class RSOptionalBootstrap {
+    private RSOptionalBootstrap() {}
+
+    public static Item createInfiniteWaterDisk() {
+        return new InfiniteDiskItem(StorageType.FLUID, new ResourceLocation("minecraft", "water"));
+    }
+
+    public static Item createInfiniteLavaDisk() {
+        return new InfiniteDiskItem(StorageType.FLUID, new ResourceLocation("minecraft", "lava"));
+    }
+
+    public static void registerItems(IEventBus modBus) {
+        ModItems.registerOptionalUnifiedDisk(UnifiedDiskItem::new);
+        ModItems.registerOptionalResonance(modBus,
+                () -> ResonanceDiskItem.INSTANCE);
+        ModItems.registerOptionalVoidUpgrade(modBus,
+                RSVoidUpgradeItem::new);
+    }
+
+    public static void registerBlocks(IEventBus modBus) {
+        ModBlocks.init(modBus);
+        ResonantMagicBlockEntities.init(modBus);
+        ModItems.registerOptionalMagicBlocks();
+    }
+
+    public static void registerBindings() {
+        AltarBindingRegistry.registerHook(AltarBinding.RS_NETWORK, RSBindingHook.INSTANCE);
+        com.huanghuang.rsintegration.network.binding.RSAltarBindingResolver.registerFallback();
+        RsiCore.LOGGER.info("[RSI-Magic] 已注册 RS NetworkItem 共振方块绑定支持");
+    }
+
+    public static void registerCommon() {
+        com.huanghuang.rsintegration.mods.rs.monitor.RsMonitorServer.registerMenuExtractor();
+        RsMonitorPackets.register(com.huanghuang.rsintegration.network.packet.NetworkHandler.CHANNEL);
+        MonitorOpenPacket.registerBackendOpener(
+                StorageBackendDescriptors.REFINED_STORAGE.backendId(),
+                RsMonitorNavigationServer::openForTask);
+        VoidUpgradeNetworkHandler.register();
+        UnifiedDiskTooltipPackets.register();
+        com.huanghuang.rsintegration.storage.disk.rs.UnifiedDiskManager.registerItemHooks();
+        com.huanghuang.rsintegration.storage.disk.rs.UnifiedDiskInventoryInitialization.registerHook();
+        ResonanceStorageResolvers.register(player -> {
+            INetwork network = RSIntegrationNetwork.resolveNetworkFromPlayer(player);
+            return network == null ? null : RSResonanceDiskAccess.find(network);
+        });
+        API.instance().getStorageDiskRegistry().add(
+                ResonanceDiskWrapper.FACTORY_ID, new ResonanceDiskFactory());
+        API.instance().getStorageDiskRegistry().add(UnifiedDiskRoot.FACTORY_ID, new UnifiedDiskFactory());
+        MinecraftForge.EVENT_BUS.register(UnifiedDiskEvents.class);
+        MinecraftForge.EVENT_BUS.register(PassiveEffectEngine.class);
+    }
+
+    public static void registerClientKeyMappings() {
+        RSSidePanelClient.registerKeyMappings();
+        RSIKeyBindings.registerKeyMappings();
+    }
+
+    public static void registerClientEventSubscribers() {
+        // 公开方法签名包含 RS 类型，必须在确认 RS 存在后手动注册。
+        MinecraftForge.EVENT_BUS.register(RsMonitorNavigationClient.class);
+        MinecraftForge.EVENT_BUS.register(UnifiedDiskTooltipClient.class);
+        MinecraftForge.EVENT_BUS.register(RSInfiniteDiskTooltip.class);
+        MinecraftForge.EVENT_BUS.register(
+                RSGridSearchCache.class);
+        MinecraftForge.EVENT_BUS.register(ResonantMagicBindingHintOverlay.class);
+        MinecraftForge.EVENT_BUS.register(ResonantMagicHud.class);
+    }
+
+    public static void registerSidePanelCommon() {
+        RSSidePanelModule.initCommon();
+    }
+
+    public static void registerSidePanelClient() {
+        if (RSSidePanelModule.isEnabled()) {
+            com.huanghuang.rsintegration.feature.sidepanel.client.RSSidePanelClient.init();
+        }
+    }
+
+    public static void onPlayerChangedDimension(ServerPlayer player) {
+        RSIntegrationNetwork.invalidateNetworkResolution(player.getUUID());
+        if (RSSidePanelNetworkHandler.hasListener(player.getUUID())) {
+            RSSidePanelNetworkHandler.unregisterListener(player.getUUID());
+            INetwork network = RSIntegrationNetwork.resolveNetworkFromPlayer(player);
+            if (network != null) RSSidePanelNetworkHandler.registerListener(player, network);
+        }
+    }
+
+    public static void clearServerState() {
+        VoidUpgradeNetworkHandler.clearServerState();
+        RSSidePanelNetworkHandler.clearServerState();
+    }
+
+}

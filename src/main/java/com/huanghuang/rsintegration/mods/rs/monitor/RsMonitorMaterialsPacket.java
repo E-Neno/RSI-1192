@@ -1,0 +1,64 @@
+package com.huanghuang.rsintegration.mods.rs.monitor;
+
+import com.huanghuang.rsintegration.crafting.fluid.token.FluidTokenPacketCodec;
+import com.huanghuang.rsintegration.crafting.network.CraftClientPacketBridge;
+import com.huanghuang.rsintegration.crafting.model.MaterialKey;
+import com.huanghuang.rsintegration.crafting.monitor.protocol.MonitorMaterialCodec;
+import com.huanghuang.rsintegration.crafting.progress.snapshot.CraftMaterialView;
+import net.minecraft.network.FriendlyByteBuf;
+import net.minecraftforge.network.NetworkEvent;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.HashSet;
+import java.util.UUID;
+import java.util.function.Supplier;
+
+public record RsMonitorMaterialsPacket(int containerId, UUID session, UUID craft, long revision, long baseRevision,
+                                       boolean full, List<CraftMaterialView.Row> changed,
+                                       List<MaterialKey> removed, boolean complete) {
+    public RsMonitorMaterialsPacket {
+        changed = List.copyOf(changed);
+        removed = List.copyOf(removed);
+        if (revision <= 0 || baseRevision < 0 || revision <= baseRevision
+                || changed.size() > CraftMaterialView.MAX_ROWS || removed.size() > CraftMaterialView.MAX_ROWS) {
+            throw new IllegalArgumentException("invalid material update");
+        }
+        var keys = new HashSet<MaterialKey>();
+        for (var row : changed) if (!keys.add(row.material())) throw new IllegalArgumentException("duplicate material");
+        for (var key : removed) if (!keys.add(key)) throw new IllegalArgumentException("conflicting material update");
+        if (full && !removed.isEmpty()) throw new IllegalArgumentException("removals in full material update");
+    }
+
+    public void encode(FriendlyByteBuf buf) {
+        buf.writeVarInt(containerId);
+        buf.writeUUID(session);
+        buf.writeUUID(craft);
+        buf.writeVarLong(revision);
+        buf.writeVarLong(baseRevision);
+        buf.writeBoolean(full);
+        buf.writeBoolean(complete);
+        buf.writeVarInt(changed.size());
+        for (var row : changed) MonitorMaterialCodec.writeRow(buf, row);
+        buf.writeVarInt(removed.size());
+        for (var key : removed) FluidTokenPacketCodec.write(buf, key.toStack(1));
+    }
+
+    public static RsMonitorMaterialsPacket decode(FriendlyByteBuf buf) {
+        int menu = buf.readVarInt();
+        UUID session = buf.readUUID(), craft = buf.readUUID();
+        long revision = buf.readVarLong(), base = buf.readVarLong();
+        boolean full = buf.readBoolean(), complete = buf.readBoolean();
+        int count = MonitorMaterialCodec.readCount(buf);
+        var rows = new ArrayList<CraftMaterialView.Row>(count);
+        for (int i = 0; i < count; i++) rows.add(MonitorMaterialCodec.readRow(buf));
+        count = MonitorMaterialCodec.readCount(buf);
+        var removed = new ArrayList<MaterialKey>(count);
+        for (int i = 0; i < count; i++) removed.add(MonitorMaterialCodec.readKey(buf));
+        return new RsMonitorMaterialsPacket(menu, session, craft, revision, base, full, rows, removed, complete);
+    }
+
+    public static void handle(RsMonitorMaterialsPacket packet, Supplier<NetworkEvent.Context> supplier) {
+        CraftClientPacketBridge.enqueue(packet, supplier);
+    }
+}

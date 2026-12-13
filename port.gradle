@@ -1,0 +1,69 @@
+plugins {
+    id 'net.minecraftforge.gradle' version '6.0.54'
+}
+
+version = '1.6.3-1192.alpha1'
+group = 'com.huanghuang'
+base.archivesName = 'rs_integration-unofficial-forge-1.19.2'
+java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+minecraft {
+    mappings channel: 'official', version: '1.19.2'
+}
+def modDir = file(findProperty('mods1192') ?: '../FTB Skies 1.9.2 PC/.minecraft/versions/1.19.2-forge-43.4.5/mods')
+repositories {
+    flatDir { dirs modDir, 'port-libs' }
+}
+dependencies {
+    minecraft 'net.minecraftforge:forge:1.19.2-43.4.5'
+    ['refinedstorage:1.11.7','jei:1.19.2-forge-11.8.1.1034','ftb-library-forge:1902.4.2-build.701','ftb-teams-forge:1902.2.14-build.123','ftb-quests-forge:1902.5.10-build.497','sophisticatedcore:1.19.2-0.6.4.730','sophisticatedbackpacks:1.19.2-3.20.2.1035','Botania:1.19.2-440.2-FORGE','curios-forge:1.19.2-5.1.6.4','FarmersDelight:1.19.2-1.2.4','Jade:1.19.1-forge-8.9.2','Placebo:1.19.2-7.4.1','Apotheosis:1.19.2-6.5.2','ars_nouveau:1.19.2-3.23.0'].each { dep ->
+        implementation fg.deobf("local:${dep}")
+    }
+    compileOnly fg.deobf("local:emi:1.1.24+1.19.2+forge")
+    compileOnly fileTree('libs') {
+        include '*.jar'
+        exclude 'emi-*'
+        exclude 'refinedstorage*','jei-*','ftb-*','sophisticated*','Botania*','curios-*','FarmersDelight*','Jade-*','Placebo-*','Apotheosis-*','ars_nouveau-*','goety-2.5.36*'
+    }
+    compileOnly fileTree('port-libs') { include 'libs/*.jar', 'META-INF/jars/*.jar' }
+    compileOnly fileTree(modDir) { include 'architectury-*', 'item-filters-*' }
+}
+sourceSets.main.java.srcDirs = ['src/main/java']
+tasks.register('preparePort', Exec) {
+    dependsOn 'createMcpToSrg'
+    commandLine 'python', 'port.py', 'prepare'
+}
+compileJava {
+    dependsOn 'preparePort'
+    classpath = files('build/bd-signatures.jar') + classpath + files('libs/jei-1.20.1-forge-15.20.0.106.jar')
+    options.annotationProcessorPath = classpath
+    outputs.files 'build/rs_integration.refmap.json', 'build/rsi-mixins.srg'
+    options.compilerArgs += ['-processor', 'com.llamalad7.mixinextras.ap.MixinExtrasAP,org.spongepowered.tools.obfuscation.MixinObfuscationProcessorTargets,org.spongepowered.tools.obfuscation.MixinObfuscationProcessorInjection',
+        "-AoutSrgFile=${file('build/rsi-mixins.srg')}".toString(),
+        "-AreobfSrgFile=${file('build/mcp-srg.srg')}".toString(), "-AoutRefMapFile=${file('build/rs_integration.refmap.json')}".toString(),
+        '-AdisableTargetValidator=true', '-AdisableOverwriteChecker=true']
+}
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.compilerArgs += ['-Xmaxerrs','10000']
+}
+tasks.register('portClasspath') {
+    doLast {
+        file('build').mkdirs()
+        file('build/port.cp').text = sourceSets.main.compileClasspath.asPath
+    }
+}
+processResources {
+    filesMatching('META-INF/mods.toml') {
+        expand(mod_id: 'rs_integration', mod_version: project.version, mod_name: 'RS Integration (Unofficial 1.19.2)')
+    }
+    from('LICENSE') { into 'META-INF'; rename { 'LICENSE_RS_INTEGRATION' } }
+    from('PORT-1192.md') { into 'META-INF' }
+    from('THIRD_PARTY_NOTICES.md') { into 'META-INF' }
+}
+tasks.configureEach { if (name == 'reobfJar') extraMappings.from(file('build/rsi-mixins.srg')) }
+jar {
+    from('build/rs_integration.refmap.json')
+    from('port-libs') { include 'META-INF/jarjar/**' }
+    manifest.attributes('MixinConfigs':'rs_integration.mixins.json,rs_integration.craftflow_compat.mixins.json', 'Implementation-Version':project.version)
+    finalizedBy 'reobfJar'
+}

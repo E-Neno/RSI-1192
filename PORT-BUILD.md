@@ -14,7 +14,7 @@ python prepare_libs.py ../rsi-upstream
 
 首次构建需要联网下载 ForgeGradle、MCP 映射和库。使用 `build/libs` 内完成 reobfJar 的文件。请勿将 libs、port-libs 或 build/bd-signatures.jar 装进游戏。可选联动中没有目标版本运行依赖的部分仅使用编译签名。不会在移植版里嵌入原版 RSI、JEI 15、跨版本模组或 Minecraft。唯一嵌套依赖为 MixinExtras Forge 0.4.1。
 
-源码包附带本次实际运行的 131 个上游测试用例和 5 个移植版库存判断测试。完成构建后，在项目根目录运行下列命令。请先设好 JAVA_HOME，保持与构建使用同一套 Java 17 和模组目录。
+Alpha 2 源码包附带 150 项单元测试，其中 6 项专门检查 1.19.2 的工作台产物读取和专服安全判断。完成构建后，在项目根目录运行下列命令。请先设好 JAVA_HOME，保持与构建使用同一套 Java 17 和模组目录。
 
 ```powershell
 python prepare_libs.py ../rsi-upstream --tests
@@ -23,4 +23,10 @@ python test1192.py
 Get-Content build/unit.log -Tail 15
 ```
 
-正式发布前，请维护者在移植仓库补全问题反馈链接，复核第三方声明并在目标服务器副本上完成多人回归。
+## 专用服务器回归
+
+使用完成 `reobfJar` 的同一份 JAR 启动独立 Forge 专服和客户端，在新测试世界里等待配方索引完成。单机内置服务器不会走专服判断；仅运行 `--initSettings` 也不会建立配方索引。
+
+1. 在游戏内用有权限的测试角色执行 `/rsi_debug trace --no-inventory minecraft:crafting_table`，并检查一个无序合成配方，如 `minecraft:oak_planks`。两者都应有正确的候选产物。无库存时缺少基础材料属正常情况。
+2. 若安装了 ExtraStorage 3.0.1，再查 `extrastorage:storagepart_1024k` 和 `extrastorage:storagepart_256k`。从 JEI 预览 4096K，在没有中间元件且基础材料、加工条件足够时，检查目标不是 `air` 且包含制作 3 个 1024K 和 9 个 256K 的步骤。
+3. 确认合成后检查物品确实回到 RS。再用缺料场景检查预览仍显示正确目标且不会无故扣料。仅核对候选数不算完整联机回归。

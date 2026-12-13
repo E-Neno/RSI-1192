@@ -1,6 +1,5 @@
 package com.huanghuang.rsintegration.recipe;
 
-import net.minecraft.core.RegistryAccess;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.Recipe;
 import org.objectweb.asm.ClassReader;
@@ -19,6 +18,7 @@ import org.objectweb.asm.tree.TypeInsnNode;
 
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -47,7 +47,7 @@ public final class RecipeResultMethodSafety {
     }
 
     private static boolean inspectResultMethod(Class<?> recipeClass) {
-        Method contract = findRecipeContractMethod();
+        Method contract = findRecipeContractMethod(Recipe.class);
         if (contract == null) return false;
         String descriptor = Type.getMethodDescriptor(contract);
         // 反射查找方法会提前解析无关方法的客户端类型，必须直接读取字节码。
@@ -72,11 +72,15 @@ public final class RecipeResultMethodSafety {
         return false;
     }
 
-    private static Method findRecipeContractMethod() {
-        for (Method method : Recipe.class.getMethods()) {
-            if (method.getReturnType() == ItemStack.class
-                    && method.getParameterCount() == 1
-                    && method.getParameterTypes()[0] == RegistryAccess.class) {
+    // 1.19.2: getResultItem() and getToastSymbol() both return ItemStack.
+    // Inspect only the former, in both the development and reobfuscated namespaces.
+    static Method findRecipeContractMethod(Class<?> contract) {
+        for (Method method : contract.getDeclaredMethods()) {
+            String name = method.getName();
+            if ((name.equals("getResultItem") || name.equals("m_8043_"))
+                    && Modifier.isAbstract(method.getModifiers())
+                    && method.getReturnType() == ItemStack.class
+                    && method.getParameterCount() == 0) {
                 return method;
             }
         }

@@ -2,7 +2,7 @@ plugins {
     id 'net.minecraftforge.gradle' version '6.0.54'
 }
 
-version = '1.6.3-1192.alpha1'
+version = '1.6.3-1192.alpha2'
 group = 'com.huanghuang'
 base.archivesName = 'rs_integration-unofficial-forge-1.19.2'
 java.toolchain.languageVersion = JavaLanguageVersion.of(17)
